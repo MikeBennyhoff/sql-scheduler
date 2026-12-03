@@ -20,6 +20,9 @@ public sealed class SqlConnectionProfile
     /// <summary>SqlLogin only — DPAPI-protected ciphertext, never plaintext. Null for WindowsIntegrated.</summary>
     public byte[]? EncryptedPassword { get; set; }
 
+    /// <summary>Accept the server's certificate without checking it. Off for new connections; a server on this computer is always accepted.</summary>
+    public bool TrustServerCertificate { get; set; }
+
     public DateTime? LastTestedUtc { get; set; }
     public bool? LastTestSucceeded { get; set; }
     public string? LastTestMessage { get; set; }

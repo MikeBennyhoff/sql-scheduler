@@ -12,6 +12,16 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
 
     private SqlConnection Open() => new(_options.ConnectionString);
 
+    /// <summary>Adds the certificate column to an older database. Connections that already exist keep trusting their server (DEFAULT 1).</summary>
+    public static async Task EnsureSchemaAsync(SchedulerDbOptions options, CancellationToken ct = default)
+    {
+        await using var conn = new SqlConnection(options.ConnectionString);
+        await conn.ExecuteAsync(new CommandDefinition("""
+            IF OBJECT_ID(N'dbo.SqlConnections') IS NOT NULL AND COL_LENGTH(N'dbo.SqlConnections', N'TrustServerCertificate') IS NULL
+                ALTER TABLE dbo.SqlConnections ADD TrustServerCertificate BIT NOT NULL CONSTRAINT DF_SqlConnections_TrustServerCertificate DEFAULT 1;
+            """, cancellationToken: ct));
+    }
+
     public async Task<ConnectionDeleteResult> DeleteAsync(int connectionId, CancellationToken ct = default)
     {
         using var conn = Open();
@@ -35,7 +45,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
     {
         const string sql = """
             SELECT ConnectionId, Name, ServerInstance, DatabaseName AS [Database], AuthMode, UserName,
-                   EncryptedPassword, LastTestedUtc, LastTestSucceeded, LastTestMessage
+                   EncryptedPassword, TrustServerCertificate, LastTestedUtc, LastTestSucceeded, LastTestMessage
             FROM dbo.SqlConnections WHERE ConnectionId = @connectionId
             """;
         using var conn = Open();
@@ -47,7 +57,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
     {
         const string sql = """
             SELECT ConnectionId, Name, ServerInstance, DatabaseName AS [Database], AuthMode, UserName,
-                   EncryptedPassword, LastTestedUtc, LastTestSucceeded, LastTestMessage
+                   EncryptedPassword, TrustServerCertificate, LastTestedUtc, LastTestSucceeded, LastTestMessage
             FROM dbo.SqlConnections ORDER BY Name
             """;
         using var conn = Open();
@@ -61,9 +71,9 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
         if (profile.ConnectionId == 0)
         {
             const string insert = """
-                INSERT INTO dbo.SqlConnections (Name, ServerInstance, DatabaseName, AuthMode, UserName, EncryptedPassword)
+                INSERT INTO dbo.SqlConnections (Name, ServerInstance, DatabaseName, AuthMode, UserName, EncryptedPassword, TrustServerCertificate)
                 OUTPUT INSERTED.ConnectionId
-                VALUES (@Name, @ServerInstance, @Database, @AuthMode, @UserName, @EncryptedPassword)
+                VALUES (@Name, @ServerInstance, @Database, @AuthMode, @UserName, @EncryptedPassword, @TrustServerCertificate)
                 """;
             return await conn.ExecuteScalarAsync<int>(new CommandDefinition(insert, ConnRow.FromModel(profile), cancellationToken: ct));
         }
@@ -71,7 +81,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
         const string update = """
             UPDATE dbo.SqlConnections SET
                 Name = @Name, ServerInstance = @ServerInstance, DatabaseName = @Database,
-                AuthMode = @AuthMode, UserName = @UserName, EncryptedPassword = @EncryptedPassword
+                AuthMode = @AuthMode, UserName = @UserName, EncryptedPassword = @EncryptedPassword, TrustServerCertificate = @TrustServerCertificate
             WHERE ConnectionId = @ConnectionId
             """;
         await conn.ExecuteAsync(new CommandDefinition(update, ConnRow.FromModel(profile), cancellationToken: ct));
@@ -98,6 +108,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
         public byte AuthMode { get; set; }
         public string? UserName { get; set; }
         public byte[]? EncryptedPassword { get; set; }
+        public bool TrustServerCertificate { get; set; }
         public DateTime? LastTestedUtc { get; set; }
         public bool? LastTestSucceeded { get; set; }
         public string? LastTestMessage { get; set; }
@@ -111,6 +122,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
             AuthMode = (SqlAuthMode)r.AuthMode,
             UserName = r.UserName,
             EncryptedPassword = r.EncryptedPassword,
+            TrustServerCertificate = r.TrustServerCertificate,
             LastTestedUtc = r.LastTestedUtc,
             LastTestSucceeded = r.LastTestSucceeded,
             LastTestMessage = r.LastTestMessage
@@ -124,7 +136,8 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
             p.Database,
             AuthMode = (byte)p.AuthMode,
             p.UserName,
-            p.EncryptedPassword
+            p.EncryptedPassword,
+            p.TrustServerCertificate
         };
     }
 }

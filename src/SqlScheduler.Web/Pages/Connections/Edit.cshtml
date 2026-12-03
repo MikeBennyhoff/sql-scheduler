@@ -61,6 +61,14 @@
                 <span asp-validation-for="Input.Password" style="color:var(--critical); font-size:12px;"></span>
             </div>
 
+            <div class="field">
+                <label style="display:flex; align-items:center; gap:8px;">
+                    <input type="checkbox" asp-for="Input.TrustServerCertificate" style="width:auto;" />
+                    Trust this server's certificate without checking it
+                </label>
+                <div class="info-note">Leave off when the server has a certificate from an authority this computer trusts. A server on this computer is always accepted.</div>
+            </div>
+
             <div class="info-note">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
                 Windows-integrated connections run as the scheduler's own service account — no password stored.

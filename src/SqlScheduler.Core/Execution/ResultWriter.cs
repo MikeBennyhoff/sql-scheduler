@@ -184,14 +184,14 @@ public static class ResultWriter
 
     public static async Task<IReadOnlyList<SavedResultSet>> SaveAsync(
         SqlDataReader reader, ScheduledJob job, ResultSettings settings, SqlConnection target, SqlTransaction tx,
-        DateTime runUtc, double maxDatabaseGb, int firstSetNo, CancellationToken ct)
+        DateTime runUtc, double maxDatabaseGb, int firstSetNo, CancellationToken ct, IReadOnlyList<string>? csvAllowedFolders = null)
     {
         var runId = job.RunId ?? runUtc.Ticks;
         var saved = new List<SavedResultSet>();
         var tempFiles = new List<(string temp, string final)>();
         var csvFolder = string.IsNullOrWhiteSpace(settings.CsvFolder) ? null : settings.CsvFolder.Trim();
-        if (csvFolder is not null && (!Path.IsPathRooted(csvFolder) || csvFolder.Contains("..")))
-            throw new ResultSaveException($"CSV folder '{csvFolder}' must be a full path (for example D:\\Results) without '..'.");
+        if (csvFolder is not null && CsvRules.FolderProblem(csvFolder, csvAllowedFolders, CsvRules.InstallFolder()) is { } folderProblem)
+            throw new ResultSaveException(folderProblem);
 
         try
         {
@@ -234,7 +234,7 @@ public static class ResultWriter
                     csvFinal = Path.Combine(csvFolder, $"{SanitizeName(job.Name)}_{runUtc:yyyyMMdd_HHmmss}_{setNo}.csv");
                     csvTemp = csvFinal + ".tmp";
                     csv = new StreamWriter(csvTemp, false, new UTF8Encoding(true));
-                    await csv.WriteLineAsync(string.Join(",", cols.Select(c => CsvCell(c.Name))));
+                    await csv.WriteLineAsync(string.Join(",", cols.Select(c => CsvRules.Cell(c.Name))));
                 }
 
                 long rows = 0; var capped = false;
@@ -256,12 +256,18 @@ public static class ResultWriter
                             if (v is DBNull) { r[i + 2] = DBNull.Value; if (csvVals is not null) csvVals[i] = ""; continue; }
                             if (cols[i].AsText) v = Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
                             r[i + 2] = v;
-                            if (csvVals is not null) csvVals[i] = CsvCell(CsvText(v));
+                            if (csvVals is not null) csvVals[i] = CsvRules.Cell(CsvText(v), v is string or char);
                         }
                         dt.Rows.Add(r);
                         if (csv is not null) await csv.WriteLineAsync(string.Join(",", csvVals!));
                         rows++;
-                        if (dt.Rows.Count >= BatchRows) { await bulk.WriteToServerAsync(dt, ct); dt.Clear(); }
+                        if (dt.Rows.Count >= BatchRows)
+                        {
+                            await bulk.WriteToServerAsync(dt, ct); dt.Clear();
+                            // a big result can pass the first check and still fill the database: look again every 50,000 rows
+                            if (rows % (BatchRows * 10) == 0 && await DatabaseGbAsync(target, tx, ct) is var now && now >= maxDatabaseGb)
+                                throw new ResultSaveException($"The results database reached {now:0.0} GB while saving (limit {maxDatabaseGb:0.#} GB). Nothing from this run was saved.");
+                        }
                     }
                     if (dt.Rows.Count > 0) await bulk.WriteToServerAsync(dt, ct);
                 }
@@ -335,6 +341,4 @@ public static class ResultWriter
         IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => v.ToString() ?? ""
     };
-
-    private static string CsvCell(string s) => s.IndexOfAny(new[] { ',', '"', '\r', '\n' }) >= 0 ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
 }

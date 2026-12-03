@@ -23,8 +23,14 @@ public sealed class JobDispatcher
     /// <summary>How long to push the next run out when a job's schedule cannot be computed.</summary>
     private static readonly TimeSpan BadScheduleRetry = TimeSpan.FromHours(1);
 
-    public JobDispatcher(IJobRepository jobs, IEnumerable<IJobExecutor> executors, ILogger<JobDispatcher> logger, IJobFailureNotifier? notifier = null)
+    /// <summary>How many jobs may run at once, over all jobs.</summary>
+    public int MaxConcurrentJobs { get; }
+    private readonly ConcurrentDictionary<int, int> _running = new();   // copies running per job
+    private int _runningTotal;
+
+    public JobDispatcher(IJobRepository jobs, IEnumerable<IJobExecutor> executors, ILogger<JobDispatcher> logger, IJobFailureNotifier? notifier = null, int maxConcurrentJobs = 8)
     {
+        MaxConcurrentJobs = Math.Max(1, maxConcurrentJobs);
         _notifier = notifier;
         _jobs = jobs;
         _executors = executors.ToList();
@@ -43,13 +49,20 @@ public sealed class JobDispatcher
 
     public async Task RunDueJobsAsync(DateTime nowUtc, CancellationToken ct = default)
     {
-        var due = await _jobs.GetDueJobsAsync(nowUtc, ct);
+        // longest waiting first: with a limit on jobs running at once, an unordered list lets the same busy jobs win every tick
+        var due = (await _jobs.GetDueJobsAsync(nowUtc, ct)).OrderBy(j => j.NextRunTime ?? DateTime.MinValue).ThenBy(j => j.LastRunStart ?? DateTime.MinValue);
         foreach (var job in due)
         {
             if (job.IsRunning && job.OverlapPolicy == OverlapPolicy.Skip)
             {
                 _logger.LogInformation("Skipping job {JobName} (id {JobId}) — still running, overlap policy is Skip.", job.Name, job.JobId);
                 continue;
+            }
+
+            if (Volatile.Read(ref _runningTotal) >= MaxConcurrentJobs)
+            {
+                _logger.LogWarning("{Limit} jobs are already running, so {JobName} (id {JobId}) waits for the next tick.", MaxConcurrentJobs, job.Name, job.JobId);
+                break;
             }
 
             if (!await _jobs.TryClaimAsync(job.JobId, nowUtc, job.OverlapPolicy == OverlapPolicy.RunAnyway, ct))
@@ -59,12 +72,26 @@ public sealed class JobDispatcher
                 continue;
             }
 
+            Interlocked.Increment(ref _runningTotal);
+            _running.AddOrUpdate(job.JobId, 1, (_, n) => n + 1);
+            if (job.OverlapPolicy == OverlapPolicy.RunAnyway)
+            {
+                try { await _jobs.SetNextRunAsync(job.JobId, NextRunCalculator.ComputeNext(job, nowUtc), ct); }
+                catch (Exception ex) { _logger.LogError(ex, "Could not move the next run of job {JobName} (id {JobId}).", job.Name, job.JobId); }
+            }
+
             // Fire-and-track: each job runs independently so one slow/stuck job never
             // blocks the rest of this tick's due jobs.
-            var task = RunOneAsync(job, ct);
+            var task = RunCountedAsync(job, ct);
             _inFlight[task] = 0;
             _ = task.ContinueWith(t => _inFlight.TryRemove(t, out _), TaskScheduler.Default);
         }
+    }
+
+    private async Task RunCountedAsync(ScheduledJob job, CancellationToken ct)
+    {
+        try { await RunOneAsync(job, ct); }
+        finally { Interlocked.Decrement(ref _runningTotal); }
     }
 
     private async Task RunOneAsync(ScheduledJob job, CancellationToken ct)
@@ -131,6 +158,9 @@ public sealed class JobDispatcher
             _logger.LogError(ex, "Job {JobName} (id {JobId}) has a schedule that cannot be computed ('{Expr}'); retrying in {Retry}. Fix the schedule on the Jobs page.",
                 job.Name, job.JobId, job.ScheduleExpr, BadScheduleRetry);
         }
+
+        // only the last copy to finish may mark the job as no longer running
+        if (_running.AddOrUpdate(job.JobId, 0, (_, n) => n - 1) > 0) return;
 
         try
         {

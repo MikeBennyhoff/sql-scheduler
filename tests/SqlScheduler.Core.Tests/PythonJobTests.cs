@@ -38,7 +38,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_RunsScript_CapturesStdoutAndArguments()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("import sys\nprint('hi', sys.argv[1:])"), "a b"));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("import sys\nprint('hi', sys.argv[1:])"), "a b"));
         Assert.Equal(JobStatus.Success, r.Status);
         Assert.Contains("hi ['a', 'b']", r.Output);
     }
@@ -51,7 +51,7 @@ public class PythonJobTests : IDisposable
         Directory.CreateDirectory(spaced);
         var path = Path.Combine(spaced, "my job.py");
         File.WriteAllText(path, "print('spaced-ok')");
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(path));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(path));
         Assert.Equal(JobStatus.Success, r.Status);
         Assert.Contains("spaced-ok", r.Output);
     }
@@ -60,10 +60,10 @@ public class PythonJobTests : IDisposable
     public async Task Python_NonZeroExit_IsFailedWithTraceback()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("raise SystemExit(3)")));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("raise SystemExit(3)")));
         Assert.Equal(JobStatus.Failed, r.Status);
         Assert.Equal(3, r.ExitCode);
-        var r2 = await new ProcessJobExecutor().ExecuteAsync(Job(Script("raise ValueError('boom')")));
+        var r2 = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("raise ValueError('boom')")));
         Assert.Equal(JobStatus.Failed, r2.Status);
         Assert.Contains("boom", r2.ErrorMessage);
     }
@@ -72,7 +72,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_Utf8Output_IsNotGarbled()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("print('caf\u00e9 \u2713 \u00fc')")));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("print('caf\u00e9 \u2713 \u00fc')")));
         Assert.Equal(JobStatus.Success, r.Status);
         Assert.Contains("caf\u00e9 \u2713 \u00fc", r.Output);
     }
@@ -81,7 +81,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_DefaultWorkingDirectory_IsTheScriptsFolder()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("import os\nprint('cwd=' + os.getcwd())")));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("import os\nprint('cwd=' + os.getcwd())")));
         Assert.Equal(JobStatus.Success, r.Status);
         Assert.Contains("cwd=" + _dir, r.Output, StringComparison.OrdinalIgnoreCase);
     }
@@ -91,7 +91,7 @@ public class PythonJobTests : IDisposable
     {
         if (Python is null) return;
         var wd = Path.Combine(_dir, "wd"); Directory.CreateDirectory(wd);
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("import os\nprint('cwd=' + os.getcwd())"), workDir: wd));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("import os\nprint('cwd=' + os.getcwd())"), workDir: wd));
         Assert.Contains("cwd=" + wd, r.Output, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -99,7 +99,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_Timeout_KillsAndReportsTimedOut()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("import time\nprint('start', flush=True)\ntime.sleep(60)"), timeout: 2));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("import time\nprint('start', flush=True)\ntime.sleep(60)"), timeout: 2));
         Assert.Equal(JobStatus.TimedOut, r.Status);
         Assert.Contains("start", r.Output);
     }
@@ -108,7 +108,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_PartialOutputBeforeCrash_IsKept()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Script("print('step 1')\nraise RuntimeError('x')")));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Script("print('step 1')\nraise RuntimeError('x')")));
         Assert.Contains("step 1", r.Output);
     }
 
@@ -116,7 +116,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_InterpreterDoesNotExist_FailsClearly()
     {
         var job = Job("x.py"); job.InterpreterPath = @"C:\nope\python.exe";
-        var r = await new ProcessJobExecutor().ExecuteAsync(job);
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(job);
         Assert.Equal(JobStatus.Failed, r.Status);
         Assert.Contains("python.exe", r.ErrorMessage);
     }
@@ -125,7 +125,7 @@ public class PythonJobTests : IDisposable
     public async Task Python_ScriptMissing_FailsBeforeStart()
     {
         if (Python is null) return;
-        var r = await new ProcessJobExecutor().ExecuteAsync(Job(Path.Combine(_dir, "missing.py")));
+        var r = await new ProcessJobExecutor(_ => null).ExecuteAsync(Job(Path.Combine(_dir, "missing.py")));
         Assert.Equal(JobStatus.Failed, r.Status);
     }
 }

@@ -17,9 +17,12 @@ public class EditModel : PageModel
     private readonly IJobOptionsRepository _jobOptions;
     private readonly ICredentialProtector _protector;
 
+    private readonly ResultsDbOptions _results;
+
     public EditModel(IJobRepository jobs, ISqlConnectionRepository connections, IResultSettingsRepository resultSettings,
-        IJobOptionsRepository jobOptions, ICredentialProtector protector)
+        IJobOptionsRepository jobOptions, ICredentialProtector protector, ResultsDbOptions results)
     {
+        _results = results;
         _jobs = jobs;
         _connections = connections;
         _resultSettings = resultSettings;
@@ -67,9 +70,16 @@ public class EditModel : PageModel
             ModelState.AddModelError(nameof(Input.InterpreterPath), "Every Python job requires its own venv interpreter path — no shared fallback.");
         if (Input.JobType == JobType.Tsql && Input.ConnectionId is null)
             ModelState.AddModelError(nameof(Input.ConnectionId), "T-SQL jobs require a target connection.");
-        if (Input.JobType == JobType.Tsql && Input.SaveResults && !string.IsNullOrWhiteSpace(Input.CsvFolder) &&
-            (!System.IO.Path.IsPathRooted(Input.CsvFolder.Trim()) || Input.CsvFolder.Contains("..")))
-            ModelState.AddModelError(nameof(Input.CsvFolder), "The CSV folder must be a full path such as D:/Results (no '..').");
+        if (Input.JobType == JobType.Tsql && Input.SaveResults && !string.IsNullOrWhiteSpace(Input.CsvFolder)
+            && CsvRules.FolderProblem(Input.CsvFolder, _results.CsvAllowedFolders, CsvRules.InstallFolder()) is { } folderProblem)
+            ModelState.AddModelError(nameof(Input.CsvFolder), folderProblem);
+        if (ModelState.IsValid && Input.JobType is JobType.PowerShell or JobType.Python or JobType.Cmd)
+        {
+            string? unsafeFiles;
+            try { unsafeFiles = ProcessJobExecutor.TrustProblem(Input.ToModel()); }
+            catch (Exception ex) { unsafeFiles = "The job's files could not be checked: " + ex.Message; }
+            if (unsafeFiles is not null) ModelState.AddModelError(nameof(Input.Command), unsafeFiles);
+        }
         if (Input.ScheduleType == ScheduleType.Interval &&
             (!int.TryParse(Input.ScheduleExpr, out var seconds) || seconds <= 0))
         {

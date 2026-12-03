@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using SqlScheduler.Core.Data;
+using SqlScheduler.Core.Execution;
 using SqlScheduler.Core.Models;
 using SqlScheduler.Core.Security;
 
@@ -37,7 +38,8 @@ public class EditModel : PageModel
                     ServerInstance = profile.ServerInstance,
                     Database = profile.Database,
                     AuthMode = profile.AuthMode,
-                    UserName = profile.UserName
+                    UserName = profile.UserName,
+                    TrustServerCertificate = profile.TrustServerCertificate
                 };
             }
         }
@@ -50,6 +52,15 @@ public class EditModel : PageModel
         if (Input.AuthMode == SqlAuthMode.SqlLogin && Input.ConnectionId == 0 && string.IsNullOrWhiteSpace(Input.Password))
             ModelState.AddModelError(nameof(Input.Password), "SQL login requires a password.");
 
+        var stored = Input.ConnectionId != 0 ? await _connections.GetAsync(Input.ConnectionId) : null;
+        if (Input.ConnectionId != 0 && Input.AuthMode == SqlAuthMode.SqlLogin && string.IsNullOrWhiteSpace(Input.Password)
+            && ConnectionRules.PasswordMustBeRetyped(stored, new SqlConnectionProfile
+            {
+                Name = Input.Name, ServerInstance = Input.ServerInstance, Database = Input.Database, AuthMode = Input.AuthMode,
+                UserName = Input.UserName, TrustServerCertificate = Input.TrustServerCertificate
+            }))
+            ModelState.AddModelError(nameof(Input.Password), "Type the password again: the server, database, user, sign-in type or certificate setting changed.");
+
         if (!ModelState.IsValid) return Page();
 
         var profile = new SqlConnectionProfile
@@ -59,7 +70,8 @@ public class EditModel : PageModel
             ServerInstance = Input.ServerInstance,
             Database = Input.Database,
             AuthMode = Input.AuthMode,
-            UserName = Input.AuthMode == SqlAuthMode.SqlLogin ? Input.UserName : null
+            UserName = Input.AuthMode == SqlAuthMode.SqlLogin ? Input.UserName : null,
+            TrustServerCertificate = Input.TrustServerCertificate
         };
 
         if (Input.AuthMode == SqlAuthMode.SqlLogin && !string.IsNullOrWhiteSpace(Input.Password))
@@ -69,8 +81,7 @@ public class EditModel : PageModel
         else if (Input.AuthMode == SqlAuthMode.SqlLogin && Input.ConnectionId != 0)
         {
             // Editing an existing SQL-login connection without retyping the password — keep the stored one.
-            var existing = await _connections.GetAsync(Input.ConnectionId);
-            profile.EncryptedPassword = existing?.EncryptedPassword;
+            profile.EncryptedPassword = stored?.EncryptedPassword;
         }
 
         try
@@ -102,5 +113,6 @@ public class EditModel : PageModel
         public SqlAuthMode AuthMode { get; set; } = SqlAuthMode.WindowsIntegrated;
         public string? UserName { get; set; }
         public string? Password { get; set; }
+        public bool TrustServerCertificate { get; set; }
     }
 }

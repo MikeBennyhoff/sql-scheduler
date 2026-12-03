@@ -11,6 +11,44 @@ namespace SqlScheduler.Core.Execution;
 /// </summary>
 public sealed class ProcessJobExecutor : IJobExecutor
 {
+    private readonly Func<ScheduledJob, string?> _trust;
+
+    /// <param name="trust">Why this job's files may not be run, or null. Defaults to the file permission check; tests that run from shared folders replace it.</param>
+    public ProcessJobExecutor(Func<ScheduledJob, string?>? trust = null) => _trust = trust ?? TrustProblem;
+
+    /// <summary>Only administrators and the service account may be able to change what the job runs. A cmd command line is not parsed; its working folder is checked.</summary>
+    public static string? TrustProblem(ScheduledJob job)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var dir = ResolveWorkingDirectory(job);
+        string? script = job.JobType is JobType.PowerShell or JobType.Python
+            ? (Path.IsPathRooted(job.Command) ? job.Command : Path.Combine(dir, job.Command))
+            : null;
+        var paths = new List<string?> { script, string.IsNullOrWhiteSpace(job.WorkingDirectory) ? null : dir };
+        if (job.JobType == JobType.Python && !string.IsNullOrWhiteSpace(job.InterpreterPath))
+        {
+            paths.Add(job.InterpreterPath);
+            paths.AddRange(PythonEnvironmentPaths(job.InterpreterPath));
+        }
+        return Security.FileTrust.Problem(paths.ToArray());
+    }
+
+    /// <summary>What a virtual environment loads besides its own python.exe: its settings, its packages and the base Python it names.</summary>
+    public static IReadOnlyList<string> PythonEnvironmentPaths(string interpreter)
+    {
+        var folder = Path.GetDirectoryName(Path.GetFullPath(interpreter.Trim().Trim('"')));
+        foreach (var root in new[] { folder, folder is null ? null : Path.GetDirectoryName(folder) })
+        {
+            var config = root is null ? null : Path.Combine(root, "pyvenv.cfg");
+            if (config is null || !File.Exists(config)) continue;
+            var paths = new List<string> { config, Path.Combine(root!, "Lib", "site-packages") };
+            var home = File.ReadLines(config).Select(l => l.Split('=', 2)).FirstOrDefault(p => p.Length == 2 && p[0].Trim() == "home")?[1].Trim();
+            if (!string.IsNullOrEmpty(home)) paths.AddRange([home, Path.Combine(home, "python.exe"), Path.Combine(home, "Lib")]);
+            return paths;
+        }
+        return [];
+    }
+
     public bool CanExecute(JobType jobType) =>
         jobType is JobType.PowerShell or JobType.Python or JobType.Cmd;
 
@@ -25,6 +63,12 @@ public sealed class ProcessJobExecutor : IJobExecutor
         {
             return new JobExecutionResult(JobStatus.Failed, null, null, ex.Message);
         }
+
+        string? unsafeFiles;
+        try { unsafeFiles = _trust(job); }
+        catch (Exception ex) { unsafeFiles = $"The job's files could not be checked: {ex.Message}"; }
+        if (unsafeFiles is not null)
+            return new JobExecutionResult(JobStatus.Failed, null, null, unsafeFiles);
 
         var psi = new ProcessStartInfo
         {
@@ -51,11 +95,7 @@ public sealed class ProcessJobExecutor : IJobExecutor
         var stdout = new OutputCapture();
         var stderr = new OutputCapture();
 
-        using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        // e.Data is null once at end-of-stream; appending that as "\n" made EVERY run carry a stray newline as its error text,
-        // so a successful job looked like it had an (empty) error and the History page showed that instead of the output.
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) stdout.Append(e.Data + "\n"); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderr.Append(e.Data + "\n"); };
+        using var process = new Process { StartInfo = psi };
 
         try
         {
@@ -66,8 +106,8 @@ public sealed class ProcessJobExecutor : IJobExecutor
             return new JobExecutionResult(JobStatus.Failed, null, null, $"Failed to start process '{exe}': {ex.Message}");
         }
 
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+        // read in fixed-size blocks: a line-based reader holds a whole line in memory, however long it is
+        var reading = Task.WhenAll(PumpAsync(process.StandardOutput, stdout), PumpAsync(process.StandardError, stderr));
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(job.TimeoutSeconds));
@@ -75,11 +115,12 @@ public sealed class ProcessJobExecutor : IJobExecutor
         try
         {
             await process.WaitForExitAsync(timeoutCts.Token);
+            await reading.WaitAsync(timeoutCts.Token);
         }
         catch (OperationCanceledException)
         {
             TryKillTree(process);
-            await WaitBrieflyAsync(process);   // let the redirected streams drain so the partial output is complete
+            await WaitBrieflyAsync(process, reading);   // let the redirected streams drain so the partial output is complete
             if (ct.IsCancellationRequested)
             {
                 // The service is stopping — not the job's fault, so not reported as a timeout.
@@ -99,9 +140,18 @@ public sealed class ProcessJobExecutor : IJobExecutor
         return new JobExecutionResult(status, process.ExitCode, output, string.IsNullOrWhiteSpace(error) ? null : error);
     }
 
-    private static async Task WaitBrieflyAsync(Process process)
+    private static async Task PumpAsync(StreamReader reader, OutputCapture into)
     {
-        try { await process.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token); }
+        var buffer = new char[4096];
+        int n;
+        while ((n = await reader.ReadAsync(buffer)) > 0)
+            into.Append(new string(buffer, 0, n).Replace("\r", ""));   // keep draining after the cap, or the process blocks
+    }
+
+    private static async Task WaitBrieflyAsync(Process process, Task reading)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { await process.WaitForExitAsync(limit.Token); await reading.WaitAsync(limit.Token); }
         catch { /* best-effort */ }
     }
 
@@ -121,15 +171,25 @@ public sealed class ProcessJobExecutor : IJobExecutor
         return Environment.CurrentDirectory;
     }
 
-    /// <summary>PowerShell 7 (pwsh.exe) is not installed on a fresh Windows 11 box; Windows PowerShell 5.1 always is.</summary>
-    internal static string PowerShellExe()
+    /// <summary>
+    /// Always a full path: a bare name is looked up in the application and current folders first. PowerShell 7 (pwsh.exe) is
+    /// not installed on a fresh Windows 11 box; Windows PowerShell 5.1 always is.
+    /// </summary>
+    public static string PowerShellExe()
     {
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
-            try { if (File.Exists(Path.Combine(dir.Trim('"'), "pwsh.exe"))) return "pwsh.exe"; } catch { }
+            try
+            {
+                var candidate = Path.Combine(dir.Trim('"'), "pwsh.exe");
+                if (Path.IsPathFullyQualified(candidate) && File.Exists(candidate)) return candidate;
+            }
+            catch { }
         }
-        return "powershell.exe";
+        return Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
     }
+
+    public static string CmdExe() => Path.Combine(Environment.SystemDirectory, "cmd.exe");
 
     private static void TryKillTree(Process process)
     {
@@ -148,7 +208,7 @@ public sealed class ProcessJobExecutor : IJobExecutor
                     ? throw new InvalidOperationException("Python jobs require InterpreterPath — no shared interpreter fallback.")
                     : job.InterpreterPath,
                 $"\"{job.Command}\"{scriptArgs}"),
-            JobType.Cmd => ("cmd.exe", $"/c {job.Command}{scriptArgs}"),
+            JobType.Cmd => (CmdExe(), $"/c {job.Command}{scriptArgs}"),
             _ => throw new NotSupportedException($"{job.JobType} is not a process job type.")
         };
     }

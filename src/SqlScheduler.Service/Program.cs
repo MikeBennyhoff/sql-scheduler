@@ -19,24 +19,36 @@ builder.Services.AddSingleton<IJobRepository, SqlJobRepository>();
 builder.Services.AddSingleton<ISqlConnectionRepository, SqlConnectionRepository>();
 builder.Services.AddSingleton<HeartbeatWriter>();
 
-builder.Services.AddSingleton(ResultsDbOptions.FromSchedulerConnection(connectionString, builder.Configuration.GetConnectionString("ResultsDb")));
+var resultsOptions = ResultsDbOptions.FromSchedulerConnection(connectionString, builder.Configuration.GetConnectionString("ResultsDb"));
+resultsOptions.CsvAllowedFolders = builder.Configuration.GetSection("Csv:AllowedFolders").Get<string[]>() ?? [];
+builder.Services.AddSingleton(resultsOptions);
+var maintenanceOptions = new MaintenanceOptions();
+builder.Configuration.GetSection("Maintenance").Bind(maintenanceOptions);
+builder.Services.AddSingleton(maintenanceOptions);
+builder.Services.AddSingleton<Maintenance>();
 builder.Services.AddSingleton<IResultSettingsRepository, SqlResultSettingsRepository>();
 builder.Services.AddSingleton<IJobOptionsRepository, SqlJobOptionsRepository>();
 
 // Failure alerts go to your own SMTP server; off until the Smtp section of appsettings is filled in.
 var smtpOptions = new SmtpOptions();
 builder.Configuration.GetSection("Smtp").Bind(smtpOptions);
+var smtpProblem = SqlScheduler.Core.Security.MailRules.Problem(smtpOptions.Enabled, smtpOptions.EnableSsl, smtpOptions.UserName);
+if (smtpProblem is not null) smtpOptions.Enabled = false;
 builder.Services.AddSingleton(smtpOptions);
 builder.Services.AddSingleton<IAlertMailSender, SmtpAlertMailSender>();
 builder.Services.AddSingleton<IJobFailureNotifier, MailJobFailureNotifier>();
 
-builder.Services.AddSingleton<IJobExecutor, ProcessJobExecutor>();
+builder.Services.AddSingleton<IJobExecutor>(_ => new ProcessJobExecutor());
 builder.Services.AddSingleton<IJobExecutor, TsqlJobExecutor>();
-builder.Services.AddSingleton<JobDispatcher>();
+builder.Services.AddSingleton(sp => new JobDispatcher(sp.GetRequiredService<IJobRepository>(), sp.GetServices<IJobExecutor>(),
+    sp.GetRequiredService<ILogger<JobDispatcher>>(), sp.GetService<IJobFailureNotifier>(),
+    builder.Configuration.GetValue("Scheduler:MaxConcurrentJobs", 8)));
 
 builder.Services.AddHostedService<SchedulerWorker>();
 
 var host = builder.Build();
+if (smtpProblem is not null) host.Services.GetRequiredService<ILogger<SchedulerWorker>>().LogError("{Problem}", smtpProblem);
+await SqlConnectionRepository.EnsureSchemaAsync(host.Services.GetRequiredService<SchedulerDbOptions>());
 await host.Services.GetRequiredService<IResultSettingsRepository>().EnsureSchemaAsync();
 await host.Services.GetRequiredService<IJobOptionsRepository>().EnsureSchemaAsync();   // idempotent: an upgraded install gets dbo.JobResultSettings with no separate migration
 host.Run();

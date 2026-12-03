@@ -15,6 +15,7 @@ CREATE TABLE dbo.SqlConnections
     AuthMode            TINYINT         NOT NULL,   -- 0 = WindowsIntegrated, 1 = SqlLogin
     UserName            NVARCHAR(200)   NULL,
     EncryptedPassword   VARBINARY(512)  NULL,       -- DPAPI ciphertext, CurrentUser scope (service account)
+    TrustServerCertificate BIT          NOT NULL CONSTRAINT DF_SqlConnections_TrustServerCertificate DEFAULT 0,
     LastTestedUtc       DATETIME2       NULL,
     LastTestSucceeded   BIT             NULL,
     LastTestMessage     NVARCHAR(1000)  NULL,

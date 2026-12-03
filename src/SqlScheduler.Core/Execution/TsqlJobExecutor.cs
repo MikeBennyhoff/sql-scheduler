@@ -162,7 +162,7 @@ public sealed class TsqlJobExecutor : IJobExecutor
                 {
                     await using var command = new SqlCommand(batches[b].Text, connection) { CommandTimeout = job.TimeoutSeconds };
                     await using var reader = await command.ExecuteReaderAsync(ct);   // errors in the job's own T-SQL surface as SqlException, handled by the caller
-                    saved.AddRange(await ResultWriter.SaveAsync(reader, job, settings, target, tx, runUtc, _resultsDb?.MaxDatabaseGb ?? 8, saved.Count + 1, ct));
+                    saved.AddRange(await ResultWriter.SaveAsync(reader, job, settings, target, tx, runUtc, _resultsDb?.MaxDatabaseGb ?? 8, saved.Count + 1, ct, _resultsDb?.CsvAllowedFolders));
                 }
             }
             await tx.CommitAsync(ct);

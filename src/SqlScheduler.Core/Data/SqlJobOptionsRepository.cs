@@ -26,6 +26,11 @@ public sealed class SqlJobOptionsRepository : IJobOptionsRepository
             """;
         await using var conn = new SqlConnection(_options.ConnectionString);
         await conn.ExecuteAsync(new CommandDefinition(sql, cancellationToken: ct));
+        // jobs deleted here, so housekeeping removes only their saved results (not in 001-schema.sql: setup checks that list)
+        await conn.ExecuteAsync(new CommandDefinition("""
+            IF OBJECT_ID(N'dbo.DeletedJobs') IS NULL
+                CREATE TABLE dbo.DeletedJobs (JobId INT NOT NULL, JobName NVARCHAR(200) NOT NULL, DeletedUtc DATETIME2(3) NOT NULL);
+            """, cancellationToken: ct));
     }
 
     public async Task<JobOptions?> GetAsync(int jobId, CancellationToken ct = default)

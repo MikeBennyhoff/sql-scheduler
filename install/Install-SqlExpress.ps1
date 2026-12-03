@@ -1,4 +1,4 @@
-﻿#Requires -RunAsAdministrator
+#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Installs SQL Server 2022 Express and configures it the way the SqlScheduler stack
@@ -13,18 +13,15 @@
       3. Silent install: default instance name SQLEXPRESS, Windows Authentication only
          (matches every connection string this stack uses — Integrated Security=true),
          Database Engine only (no SSAS/SSRS — this product doesn't need them).
-      4. Enable the TCP/IP protocol and restart the service — Basic-install SQL Express
+      4. Only with -EnableNetworkAccess: enable the TCP/IP protocol and restart the service — Basic-install SQL Express
          only listens on Shared Memory/Named Pipes by default, which is enough for
          same-box connections but breaks the moment anything needs a real TCP endpoint
          (e.g. your own tooling, or SSMS from another machine).
-      5. Start + auto-start the SQL Server Browser service — harmless for a purely local
+      5. Only with -EnableNetworkAccess: start + auto-start the SQL Server Browser service — harmless for a purely local
          default-named instance, required the moment you rename the instance or connect
          to it from elsewhere.
-      6. Optionally grant a Windows account (the dedicated service account
-         Install-SqlSchedulerStack.ps1 will use) a SQL login with rights to create/own
-         the SqlScheduler databases (sysadmin is the
-         simple, honest answer for a single-purpose local control-plane instance; don't
-         reuse this instance for anything you'd want more tightly scoped).
+      6. -GrantSysadminTo can still grant an account sysadmin, but SqlScheduler does not need it and it lets anyone who can edit
+         a job control this whole SQL Server.
 
     This installs SQL Server Express itself — the box that will hold SqlScheduler's own
     control-plane databases. It does NOT touch whatever SQL Server instances your actual
@@ -36,28 +33,37 @@
     (Server=.\SQLEXPRESS) — change this and update those too, or just accept the default.
 
 .PARAMETER GrantSysadminTo
-    A Windows account (e.g. ".\svc_sqlsched") to grant sysadmin on this instance — pass
-    the SAME account you'll use for -ServiceAccount in Install-SqlSchedulerStack.ps1.
-    Optional; skip and grant access yourself later if you'd rather scope it more tightly.
+    Not needed for SqlScheduler (the stack installer grants what the services need). Grants a Windows account sysadmin.
 
 .PARAMETER InstallerPath
     Path to an already-downloaded SQL2022-SSEI-Expr.exe, to skip the download step
     (e.g. on a machine with no internet access — copy the exe over yourself first).
 
 .EXAMPLE
-    .\Install-SqlExpress.ps1 -GrantSysadminTo ".\svc_sqlsched"
+    .\Install-SqlExpress.ps1
 #>
 [CmdletBinding()]
 param(
     [string] $InstanceName = "SQLEXPRESS",
     [string] $GrantSysadminTo,
-    [string] $InstallerPath
+    [string] $InstallerPath,
+    # Listen on TCP/IP and start SQL Server Browser. Not needed when SqlScheduler and SQL Server share one machine.
+    [switch] $EnableNetworkAccess
 )
 
 $ErrorActionPreference = "Stop"
 
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "  OK: $msg" -ForegroundColor Green }
+
+# Run or ship a SQL Server installer only when Windows says its signature is valid and Microsoft made it.
+function Assert-MicrosoftSigned([string] $Path) {
+    $s = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($s.Status -ne "Valid" -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(,|$)') {
+        throw "$Path does not carry a valid Microsoft signature (status: $($s.Status)). It was not run."
+    }
+}
+
 
 # ---------------------------------------------------------------------------
 # 1. Preflight / already-installed check
@@ -81,7 +87,11 @@ Write-Ok "No existing '$InstanceName' instance found — proceeding"
 # 2. Download (or use a supplied copy of) the bootstrapper
 # ---------------------------------------------------------------------------
 if (-not $InstallerPath) {
-    $InstallerPath = Join-Path $env:TEMP "SQL2022-SSEI-Expr.exe"
+    # a new folder only SYSTEM and Administrators can write, so nothing can swap the file before it runs
+    $downloadDir = Join-Path $env:TEMP ("sqlexpress-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $downloadDir | Out-Null
+    & "$([Environment]::SystemDirectory)\icacls.exe" $downloadDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /Q | Out-Null
+    $InstallerPath = Join-Path $downloadDir "SQL2022-SSEI-Expr.exe"
     Write-Step "Downloading SQL Server 2022 Express bootstrapper (~2MB) to $InstallerPath"
     Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2216019" -OutFile $InstallerPath
     Write-Ok "Downloaded"
@@ -95,6 +105,7 @@ if (-not $InstallerPath) {
 # ---------------------------------------------------------------------------
 Write-Step "Installing SQL Server 2022 Express (this downloads the full engine package during install — several hundred MB, can take a few minutes)"
 
+Assert-MicrosoftSigned $InstallerPath
 $installArgs = @(
     "/ACTION=Install"
     "/QUIET"
@@ -104,6 +115,8 @@ $installArgs = @(
 $proc = Start-Process -FilePath $InstallerPath -ArgumentList $installArgs -Wait -PassThru
 if ($proc.ExitCode -ne 0) { throw "SQL Server Express install failed with exit code $($proc.ExitCode)." }
 Write-Ok "SQL Server Express installed (instance: $InstanceName)"
+
+if ($EnableNetworkAccess) {
 
 # ---------------------------------------------------------------------------
 # 4. Enable TCP/IP + restart
@@ -143,6 +156,8 @@ Set-Service -Name "SQLBrowser" -StartupType Automatic
 Start-Service -Name "SQLBrowser"
 Write-Ok "SQL Server Browser running and set to auto-start"
 
+}
+
 # ---------------------------------------------------------------------------
 # 6. Optional: grant the service account sysadmin
 # ---------------------------------------------------------------------------
@@ -150,6 +165,8 @@ if ($GrantSysadminTo) {
     Write-Step "Granting sysadmin to '$GrantSysadminTo' on $InstanceName"
     # Plain ADO.NET, not sqlcmd - a fresh Windows box won't have sqlcmd installed, and
     # System.Data.SqlClient is already part of every Windows/.NET install, no bundling needed.
+    Write-Host "  WARNING: SqlScheduler does not need this. sysadmin lets anyone who can edit a job control this whole SQL Server." -ForegroundColor Yellow
+    if ($GrantSysadminTo.StartsWith(".\")) { $GrantSysadminTo = "$env:COMPUTERNAME\" + $GrantSysadminTo.Substring(2) }
     try {
         Add-Type -AssemblyName "System.Data" -ErrorAction SilentlyContinue
         $escaped = $GrantSysadminTo.Replace("]", "]]")

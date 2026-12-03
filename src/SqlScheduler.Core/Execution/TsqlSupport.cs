@@ -33,6 +33,7 @@ public static class TsqlSupport
         }
         if (ex.Errors.Cast<SqlError>().Any(e => e.Number == 0 && e.Message.Contains("severe error", StringComparison.OrdinalIgnoreCase)))
             sb.Append("  [The server ended the batch without saying which statement. Use Test run on the job to find it; a statement that cannot run in this situation (for example reading the SQL Agent log while the Agent is stopped) is a common cause.]");
+        if (sb.Length > OutputCapture.MaxChars) { sb.Length = OutputCapture.MaxChars; sb.Append(" … [truncated]"); }
         return sb.Length == 0 ? ex.Message : sb.ToString();
     }
 
@@ -83,7 +84,7 @@ public static class TsqlPreview
         if (batches.Count == 0) return new PreviewResult(false, "The T-SQL is empty.", "", sets, 0, false);
 
         await using var conn = new SqlConnection(connectionString);
-        conn.InfoMessage += (_, e) => messages.AppendLine(e.Message);
+        conn.InfoMessage += (_, e) => { if (messages.Length < OutputCapture.MaxChars) messages.AppendLine(e.Message); };
         SqlTransaction? tx = null;
         var rolledBack = false;
         try
@@ -155,6 +156,9 @@ public static class TsqlSyntaxCheck
     /// <returns>Null when the connection could not be made (nothing was checked); otherwise the syntax errors found (empty = fine).</returns>
     public static async Task<IReadOnlyList<SyntaxIssue>?> CheckAsync(string connectionString, string script, CancellationToken ct)
     {
+        // SET PARSEONLY takes effect while the text is parsed, so a script that mentions it could switch the check off and run
+        if (script.Contains("PARSEONLY", StringComparison.OrdinalIgnoreCase))
+            return [new SyntaxIssue("The script mentions PARSEONLY, so it cannot be checked safely and was not sent to the server. Tick \"Skip the syntax check\" to save it unchecked.")];
         var batches = SqlBatchSplitter.Split(script);
         var issues = new List<SyntaxIssue>();
         await using var conn = new SqlConnection(connectionString);

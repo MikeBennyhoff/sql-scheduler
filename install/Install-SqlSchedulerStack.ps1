@@ -84,7 +84,8 @@ param(
     [switch] $SkipSchema,
     [switch] $PublishedOnly,
     [string] $SqlUser,
-    [switch] $CreateServiceAccount
+    [switch] $CreateServiceAccount,
+    [switch] $AdoptExistingDatabase
 )
 
 $ErrorActionPreference = "Stop"
@@ -106,15 +107,14 @@ function New-RandomText([int] $Length) {
     $text.ToString()
 }
 
-# A re-run rewrites the settings it owns and keeps everything else a person added (Smtp, AllowedHosts, ...).
+# A re-run rewrites the settings it owns and keeps everything else a person added (Smtp, AllowedHosts, an extra connection string...).
 function Write-Settings([string] $Path, [hashtable] $Values) {
-    $settings = @{}
+    $existing = $null
     if (Test-Path $Path) {
-        try { (Get-Content -Path $Path -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $settings[$_.Name] = $_.Value } }
+        try { $existing = Get-Content -Path $Path -Raw | ConvertFrom-Json }
         catch { Copy-Item $Path "$Path.bak" -Force; Write-Host "  $Path could not be read; a copy is in $Path.bak" -ForegroundColor Yellow }
     }
-    foreach ($key in $Values.Keys) { $settings[$key] = $Values[$key] }
-    $settings | ConvertTo-Json -Depth 8 | Set-Content -Path $Path -Encoding UTF8
+    Merge-AppSettings $existing $Values | ConvertTo-Json -Depth 10 | Set-Content -Path $Path -Encoding UTF8
 }
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -212,6 +212,38 @@ function Assert-AccountExists([string] $Account) {
     catch { throw "The account '$Account' does not exist. Nothing was changed. Create it first, or tick 'Create this local account' in setup (-CreateServiceAccount)." }
 }
 
+# Why this account must not run the services, or $null. Whoever edits a job runs code as this account, so it must not be
+# a built-in account or a local administrator. (Only direct members of Administrators are seen.)
+function Get-ServiceAccountProblem([string] $Sid, [string[]] $AdminSids) {
+    if ($Sid -in "S-1-5-18", "S-1-5-19", "S-1-5-20") { return "is a built-in Windows account" }
+    if ($Sid -like "S-1-5-21-*-500") { return "is the built-in Administrator account" }
+    if ($AdminSids -contains $Sid) { return "is a member of the local Administrators group" }
+    $null
+}
+
+# An existing database keeps its owner, and the owner can add jobs at any time. Use one only when a sysadmin owns it.
+function Assert-DatabaseIsSafeToUse([string] $ConnectionString, [string] $Database) {
+    # safe: owned by whoever runs setup, or by a sysadmin. Azure SQL Database (engine edition 5) has no cross-database path, so no check there.
+    $state = [string](Invoke-SqlScalar -ConnectionString $ConnectionString -Sql "SELECT CASE WHEN DB_ID(N'$Database') IS NULL THEN 'missing' WHEN CAST(SERVERPROPERTY('EngineEdition') AS int) = 5 THEN 'safe' WHEN EXISTS (SELECT 1 FROM sys.databases WHERE name = N'$Database' AND (owner_sid = SUSER_SID() OR IS_SRVROLEMEMBER('sysadmin', SUSER_SNAME(owner_sid)) = 1)) THEN 'safe' ELSE 'unsafe' END")
+    if ($state -eq "unsafe" -and -not $AdoptExistingDatabase) {
+        throw "The database '$Database' already exists and its owner is not a sysadmin, so its owner could add jobs that run as the service account. Nothing was changed. Drop it, change its owner (ALTER AUTHORIZATION), or run again with -AdoptExistingDatabase if you trust the owner."
+    }
+}
+
+# Setup owns only a few settings in each appsettings.Production.json. Everything else you added is kept.
+function Merge-AppSettings($Existing, [hashtable] $Owned) {
+    if ($null -eq $Existing) { $Existing = New-Object psobject }
+    foreach ($key in $Owned.Keys) {
+        $value = $Owned[$key]
+        if ($value -is [hashtable] -and $Existing.PSObject.Properties[$key] -and $Existing.$key -is [psobject]) {
+            $Existing.$key = Merge-AppSettings $Existing.$key $value
+        } else {
+            $Existing | Add-Member -NotePropertyName $key -NotePropertyValue $value -Force
+        }
+    }
+    $Existing
+}
+
 # Deploy = none of the script's tables exist, Skip = all of them do (a re-run). Anything between is a
 # half-built database, which must not be reported as fine.
 function Get-SchemaAction([string[]] $Expected, [string[]] $Present) {
@@ -289,6 +321,19 @@ if ($CreateServiceAccount -and $ServiceAccount.StartsWith(".\")) {
 }
 # Before any database work: a missing account used to fail only after the databases were built.
 Assert-AccountExists $ServiceAccount
+$accountSid = (New-Object System.Security.Principal.NTAccount(Get-QualifiedAccountName $ServiceAccount)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+$adminSids = @()
+try { $adminSids = @(Get-LocalGroupMember -SID "S-1-5-32-544" -ErrorAction Stop | ForEach-Object { $_.SID.Value }) }
+catch { Write-Host "  Could not list local administrators; check by hand that $ServiceAccount is not one." -ForegroundColor Yellow }
+$accountProblem = Get-ServiceAccountProblem -Sid $accountSid -AdminSids $adminSids
+if ($accountProblem) {
+    # an upgrade of an install that already runs this way must not fail half way: say so loudly instead
+    $running = (Get-CimInstance Win32_Service -Filter "Name='SqlScheduler'" -ErrorAction SilentlyContinue).StartName
+    if (-not $running -or (Get-QualifiedAccountName $running) -ne (Get-QualifiedAccountName $ServiceAccount)) {
+        throw "$ServiceAccount $accountProblem. Anyone who can edit a job would get its rights. Nothing was changed. Use an ordinary account made for SqlScheduler."
+    }
+    Write-Host "  WARNING: $ServiceAccount $accountProblem. Move SqlScheduler to an ordinary account." -ForegroundColor Yellow
+}
 
 # ---------------------------------------------------------------------------
 # The services run whatever sits in the install folder, and the config files there hold passwords. A folder made under a
@@ -426,6 +471,7 @@ if (-not $SkipSchema) {
         if (-not (Test-Path $p)) { throw "Schema script not found: $p" }
     }
 
+    Assert-DatabaseIsSafeToUse -ConnectionString $masterConnStr -Database "SqlScheduler"
     Write-Step "Creating databases on $SqlInstance"
     Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF DB_ID('SqlScheduler') IS NULL CREATE DATABASE [SqlScheduler]"
     Write-Ok "Database present"
@@ -458,7 +504,7 @@ if (-not $SqlUser) {
     $appLogin = "sqlscheduler_app"
     $appPassword = "Aa1!" + (-join (New-RandomText 28))
     Write-Step "Creating SQL login $appLogin for the services (SQL-login mode)"
-    Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF SUSER_ID(N'$appLogin') IS NULL CREATE LOGIN [$appLogin] WITH PASSWORD = N'$appPassword', CHECK_POLICY = OFF ELSE ALTER LOGIN [$appLogin] WITH PASSWORD = N'$appPassword'"
+    Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF SUSER_ID(N'$appLogin') IS NULL CREATE LOGIN [$appLogin] WITH PASSWORD = N'$appPassword' ELSE ALTER LOGIN [$appLogin] WITH PASSWORD = N'$appPassword'"
     foreach ($cs in @($schedulerConnStr)) {
         Invoke-SqlNonQuery -ConnectionString $cs -Sql "IF USER_ID(N'$appLogin') IS NULL CREATE USER [$appLogin] FOR LOGIN [$appLogin]; ALTER ROLE db_owner ADD MEMBER [$appLogin];"
     }
@@ -473,6 +519,8 @@ if (-not $SqlUser) {
 # ---------------------------------------------------------------------------
 Write-Step "Results database"
 $resultsConnStr = New-ConnStr "Results" $SqlUser $sqlAdminPassword
+# a pre-made Results database could carry triggers that run as the service login: same owner rule as the other two
+Assert-DatabaseIsSafeToUse -ConnectionString $masterConnStr -Database "Results"
 $resultsExists = [int](Invoke-SqlScalar -ConnectionString $masterConnStr -Sql "SELECT COUNT(*) FROM sys.databases WHERE name = N'Results'")
 if ($resultsExists -eq 0) {
     Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "CREATE DATABASE [Results]; ALTER DATABASE [Results] SET RECOVERY SIMPLE;"
@@ -527,23 +575,23 @@ try {
 catch { Write-Host "  Could not set up the local group '$adminGroup': $($_.Exception.Message)" -ForegroundColor Yellow }
 
 $webConfigPath = Join-Path $webPublishDir "appsettings.Production.json"
-$access = $null
+$existingWeb = $null
 if (Test-Path $webConfigPath) {
-    try { $access = (Get-Content -Path $webConfigPath -Raw | ConvertFrom-Json).Access }
-    catch { Write-Host "  The existing web config could not be read; writing a new Access list." -ForegroundColor Yellow }
+    try { $existingWeb = Get-Content -Path $webConfigPath -Raw | ConvertFrom-Json }
+    catch { }   # Write-Settings below keeps a copy and says so
 }
-if (-not $access) {
-    $access = @{ AllowedGroups = @("$env:COMPUTERNAME\$adminGroup", "BUILTIN\Administrators"); AllowedUsers = @($setupUser) }
-}
-
-Write-Settings -Path $webConfigPath -Values @{
-    Access            = $access
-    Urls              = "http://localhost:$WebPort"
+$owned = @{
     ConnectionStrings = @{
-        SchedulerDb         = $appSchedulerConnStr
-        ResultsDb           = $appResultsConnStr
+        SchedulerDb        = $appSchedulerConnStr
+        ResultsDb          = $appResultsConnStr
     }
 }
+if (-not $existingWeb.Access) {
+    $owned.Access = @{ AllowedGroups = @("$env:COMPUTERNAME\$adminGroup", "BUILTIN\Administrators"); AllowedUsers = @($setupUser) }
+}
+# the address is only changed when none is set yet or -WebPort was given
+if (-not $existingWeb.Urls -or $PSBoundParameters.ContainsKey("WebPort")) { $owned.Urls = "http://localhost:$WebPort" }
+Write-Settings -Path $webConfigPath -Values $owned
 Write-Ok "SqlScheduler.Web config written"
 
 # ---------------------------------------------------------------------------
@@ -602,7 +650,7 @@ function Install-OrUpdateService {
         if (Get-Service -Name $Name -ErrorAction SilentlyContinue) { throw "Service '$Name' is still marked for deletion - close services.msc / any open handles and re-run." }
     }
 
-    New-Service -Name $Name -BinaryPathName $BinaryPath -StartupType Automatic `
+    New-Service -Name $Name -BinaryPathName "`"$BinaryPath`"" -StartupType Automatic `
         -Credential $Credential -DisplayName $Name | Out-Null
 
     # Restart on failure: 3 attempts, 60s apart, reset the failure count after a day of uptime.

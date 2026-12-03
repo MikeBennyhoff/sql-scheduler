@@ -22,6 +22,9 @@ public interface IJobRepository
     /// <param name="allowWhileRunning">OverlapPolicy.RunAnyway: claim even though a previous copy is still running.</param>
     Task<bool> TryClaimAsync(int jobId, DateTime startUtc, bool allowWhileRunning = false, CancellationToken ct = default);
 
+    /// <summary>Moves the next run on without ending the current one (OverlapPolicy.RunAnyway: otherwise the job stays due and starts again every tick).</summary>
+    Task SetNextRunAsync(int jobId, DateTime nextRunUtc, CancellationToken ct = default);
+
     Task ReleaseAsync(int jobId, DateTime endUtc, JobStatus status, DateTime nextRunUtc, CancellationToken ct = default);
 
     Task<long> AppendHistoryAsync(JobHistoryEntry entry, CancellationToken ct = default);

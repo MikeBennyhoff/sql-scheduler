@@ -15,9 +15,13 @@ public sealed class SchedulerWorker : BackgroundService
     private readonly JobDispatcher _dispatcher;
     private readonly HeartbeatWriter _heartbeat;
     private readonly ILogger<SchedulerWorker> _logger;
+    private readonly Maintenance? _maintenance;
+    private DateTime _nextMaintenanceUtc;
+    private Task _housekeeping = Task.CompletedTask;
 
-    public SchedulerWorker(JobDispatcher dispatcher, HeartbeatWriter heartbeat, ILogger<SchedulerWorker> logger)
+    public SchedulerWorker(JobDispatcher dispatcher, HeartbeatWriter heartbeat, ILogger<SchedulerWorker> logger, Maintenance? maintenance = null)
     {
+        _maintenance = maintenance;
         _dispatcher = dispatcher;
         _heartbeat = heartbeat;
         _logger = logger;
@@ -46,6 +50,14 @@ public sealed class SchedulerWorker : BackgroundService
                 await _heartbeat.TickAsync(now, stoppingToken);
 
                 await _dispatcher.RunDueJobsAsync(now, stoppingToken);
+
+                // Housekeeping runs beside the loop (one at a time): a long cleanup must not stop jobs from starting
+                // or the heartbeat from ticking.
+                if (_maintenance is not null && now >= _nextMaintenanceUtc && _housekeeping.IsCompleted)
+                {
+                    _nextMaintenanceUtc = now.AddHours(1);
+                    _housekeeping = Task.Run(() => HousekeepAsync(stoppingToken), CancellationToken.None);
+                }
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
@@ -58,6 +70,14 @@ public sealed class SchedulerWorker : BackgroundService
 
         // Shutting down: give killed jobs a moment to write their history and release their flag.
         await _dispatcher.WaitForRunningJobsAsync(TimeSpan.FromSeconds(10));
+        await Task.WhenAny(_housekeeping, Task.Delay(TimeSpan.FromSeconds(5)));
+    }
+
+    private async Task HousekeepAsync(CancellationToken ct)
+    {
+        try { await _maintenance!.RunAsync(ct); }
+        catch (Exception) when (ct.IsCancellationRequested) { /* stopping */ }
+        catch (Exception ex) { _logger.LogError(ex, "Housekeeping failed; trying again in an hour."); }
     }
 
     private static async Task<bool> WaitForNextTickAsync(PeriodicTimer timer, CancellationToken ct)

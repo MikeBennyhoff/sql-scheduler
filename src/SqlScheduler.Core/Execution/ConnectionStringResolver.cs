@@ -14,7 +14,7 @@ public static class ConnectionStringResolver
         {
             DataSource = profile.ServerInstance,
             InitialCatalog = profile.Database,
-            TrustServerCertificate = true
+            TrustServerCertificate = profile.TrustServerCertificate || ConnectionRules.IsLocalServer(profile.ServerInstance)
         };
         if (!string.IsNullOrWhiteSpace(applicationName))
             csb.ApplicationName = applicationName.Length > 128 ? applicationName[..128] : applicationName;

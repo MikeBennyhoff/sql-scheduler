@@ -9,6 +9,9 @@ public sealed class ResultsDbOptions
     /// <summary>A run is refused when the target database's data files are already this big (SQL Express stops at 10 GB per database).</summary>
     public double MaxDatabaseGb { get; set; } = 8;
 
+    /// <summary>When not empty, CSV files may only be written inside these folders (configuration "Csv:AllowedFolders").</summary>
+    public IReadOnlyList<string> CsvAllowedFolders { get; set; } = [];
+
     /// <summary>Same SQL Server, database "Results", with the scheduler connection's credentials — used when ConnectionStrings:ResultsDb is not set.</summary>
     public static ResultsDbOptions FromSchedulerConnection(string schedulerConnectionString, string? explicitResultsConnectionString)
     {

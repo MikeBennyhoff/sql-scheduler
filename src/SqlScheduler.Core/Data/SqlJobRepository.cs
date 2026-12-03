@@ -100,6 +100,8 @@ public sealed class SqlJobRepository : IJobRepository
                 DELETE FROM dbo.JobHistory WHERE JobId = @jobId;
                 IF OBJECT_ID(N'dbo.JobResultSettings') IS NOT NULL DELETE FROM dbo.JobResultSettings WHERE JobId = @jobId;
                 IF OBJECT_ID(N'dbo.JobOptions') IS NOT NULL DELETE FROM dbo.JobOptions WHERE JobId = @jobId;
+                IF OBJECT_ID(N'dbo.DeletedJobs') IS NOT NULL
+                    INSERT INTO dbo.DeletedJobs (JobId, JobName, DeletedUtc) SELECT JobId, Name, SYSUTCDATETIME() FROM dbo.ScheduledJobs WHERE JobId = @jobId;
                 DELETE FROM dbo.ScheduledJobs WHERE JobId = @jobId;
                 SELECT 0;                                   -- deleted
             END
@@ -134,6 +136,13 @@ public sealed class SqlJobRepository : IJobRepository
             """;
         using var conn = Open();
         await conn.ExecuteAsync(new CommandDefinition(sql, new { nowUtc }, cancellationToken: ct));
+    }
+
+    public async Task SetNextRunAsync(int jobId, DateTime nextRunUtc, CancellationToken ct = default)
+    {
+        using var conn = Open();
+        await conn.ExecuteAsync(new CommandDefinition("UPDATE dbo.ScheduledJobs SET NextRunTime = @nextRunUtc WHERE JobId = @jobId",
+            new { jobId, nextRunUtc }, cancellationToken: ct));
     }
 
     public async Task ReleaseAsync(int jobId, DateTime endUtc, JobStatus status, DateTime nextRunUtc, CancellationToken ct = default)

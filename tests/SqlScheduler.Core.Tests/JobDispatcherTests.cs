@@ -34,6 +34,12 @@ public class JobDispatcherTests
             return Task.FromResult(true);
         }
 
+        public Task SetNextRunAsync(int jobId, DateTime nextRunUtc, CancellationToken ct = default)
+        {
+            Jobs.Single(x => x.JobId == jobId).NextRunTime = nextRunUtc;
+            return Task.CompletedTask;
+        }
+
         public Task ReleaseAsync(int jobId, DateTime endUtc, JobStatus status, DateTime nextRunUtc, CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
@@ -161,6 +167,56 @@ public class JobDispatcherTests
         await d.RunDueJobsAsync(DateTime.UtcNow);
         await WaitUntil(() => e.Calls == 2, 1000);
         Assert.Equal(2, e.Calls);
+        gate.SetResult();
+        await d.WaitForRunningJobsAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task RunAnyway_DoesNotStartAgainBeforeItsNextScheduledTime()
+    {
+        var job = Job(op: OverlapPolicy.RunAnyway);
+        var (d, _, e) = Make(job);
+        var gate = new TaskCompletionSource();
+        e.Run = async (_, _) => { await gate.Task; return new JobExecutionResult(JobStatus.Success, 0, "", null); };
+        await d.RunDueJobsAsync(DateTime.UtcNow);
+        await d.RunDueJobsAsync(DateTime.UtcNow.AddSeconds(15));   // the next poll tick
+        await Task.Delay(100);
+        Assert.Equal(1, e.Calls);
+        gate.SetResult();
+        await d.WaitForRunningJobsAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task NoMoreThanTheLimitRunAtOnce()
+    {
+        var r = new FakeRepo();
+        for (var i = 1; i <= 3; i++) { var j = Job(); j.JobId = i; r.Jobs.Add(j); }
+        var e = new FakeExecutor();
+        var gate = new TaskCompletionSource();
+        e.Run = async (_, _) => { await gate.Task; return new JobExecutionResult(JobStatus.Success, 0, "", null); };
+        var d = new JobDispatcher(r, new[] { (IJobExecutor)e }, NullLogger<JobDispatcher>.Instance, maxConcurrentJobs: 2);
+        await d.RunDueJobsAsync(DateTime.UtcNow);
+        await WaitUntil(() => e.Calls == 2, 1000);
+        Assert.Equal(2, e.Calls);
+        Assert.False(r.Jobs[2].IsRunning);
+        gate.SetResult();
+        await d.WaitForRunningJobsAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task AtTheLimit_TheLongestWaitingJobStartsFirst()
+    {
+        var r = new FakeRepo();
+        var newer = Job(); newer.JobId = 1; newer.NextRunTime = DateTime.UtcNow.AddSeconds(-5);
+        var older = Job(); older.JobId = 2; older.NextRunTime = DateTime.UtcNow.AddMinutes(-10);
+        r.Jobs.Add(newer); r.Jobs.Add(older);
+        var e = new FakeExecutor();
+        var gate = new TaskCompletionSource();
+        e.Run = async (_, _) => { await gate.Task; return new JobExecutionResult(JobStatus.Success, 0, "", null); };
+        var d = new JobDispatcher(r, new[] { (IJobExecutor)e }, NullLogger<JobDispatcher>.Instance, maxConcurrentJobs: 1);
+        await d.RunDueJobsAsync(DateTime.UtcNow);
+        Assert.True(older.IsRunning);
+        Assert.False(newer.IsRunning);
         gate.SetResult();
         await d.WaitForRunningJobsAsync(TimeSpan.FromSeconds(5));
     }

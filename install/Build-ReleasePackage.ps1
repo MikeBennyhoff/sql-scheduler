@@ -21,7 +21,7 @@
     On the target machine (no internet, no source, no SDK needed - everything above is
     self-contained):
         cd <copied folder>
-        .\Install-SqlExpress.cmd -InstallerPath ".\offline\SQLEXPR_x64_ENU.exe" -GrantSysadminTo ".\svc_sqlsched"
+        .\Install-SqlExpress.cmd -InstallerPath ".\offline\SQLEXPR_x64_ENU.exe"
         .\Install-SqlSchedulerStack.cmd -ServiceAccount ".\svc_sqlsched" -InstallPath (Get-Location) -PublishedOnly
 
 .PARAMETER OutputDir
@@ -41,7 +41,9 @@
 param(
     [string] $OutputDir,
     [string] $SourceRoot,
-    [switch] $SkipOfflineInstallerCheck
+    [switch] $SkipOfflineInstallerCheck,
+    # Thumbprint of a code signing certificate in Cert:\CurrentUser\My. Without one the package is built unsigned and says so.
+    [string] $SigningThumbprint = $env:SQLSCHED_SIGN_THUMBPRINT
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,10 +62,30 @@ Write-Ok "dotnet SDK found"
 
 $schedulerRepo = $SourceRoot
 
+# Record which source went into this build, when the folder is a git checkout.
+$commits = [ordered]@{ SqlScheduler = "unknown (not a git checkout)" }
+if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $schedulerRepo ".git"))) {
+    $head = (git -C $schedulerRepo rev-parse HEAD)
+    $changes = @(git -C $schedulerRepo status --porcelain --untracked-files=no)
+    $commits.SqlScheduler = if ($changes.Count) { "$head (with local changes)" } else { "$head" }
+}
+
+function Invoke-Signing([string[]] $Files) {
+    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint" -ErrorAction Stop
+    foreach ($f in $Files) {
+        $result = Set-AuthenticodeSignature -LiteralPath $f -Certificate $cert -HashAlgorithm SHA256
+        if ($result.Status -ne "Valid") { throw "Signing failed for $f ($($result.Status): $($result.StatusMessage))." }
+    }
+}
+
 $offlineDir = Join-Path $scriptDir "offline"
 $offlineInstaller = Get-ChildItem $offlineDir -Filter "SQLEXPR*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $offlineInstaller -and -not $SkipOfflineInstallerCheck) {
     throw "No offline SQL Express installer found in $offlineDir. Run Get-OfflineSqlExpressInstaller.ps1 first, or pass -SkipOfflineInstallerCheck to build without it (you'll need to add one by hand before shipping)."
+}
+if ($offlineInstaller) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $offlineInstaller.FullName
+    if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(,|$)') { throw "$($offlineInstaller.FullName) does not carry a valid Microsoft signature ($($sig.Status))." }
 }
 if ($offlineInstaller) { Write-Ok "Offline SQL Express installer found: $($offlineInstaller.Name) ($([math]::Round($offlineInstaller.Length / 1MB, 0)) MB)" }
 
@@ -117,6 +139,17 @@ if ($offlineInstaller) {
     Write-Ok "Copied $($offlineInstaller.Name)"
 }
 
+[IO.File]::WriteAllText((Join-Path $OutputDir "build-info.json"), ($commits | ConvertTo-Json))
+if ($SigningThumbprint) {
+    Write-Step "Signing"
+    $own = @(Get-ChildItem $servicePublishDir, $webPublishDir -Recurse -File | Where-Object { $_.Name -match '^SqlScheduler\..*\.(exe|dll)$' } | ForEach-Object FullName)
+    $own += @(Get-ChildItem $OutputDir -Filter *.ps1 -File | ForEach-Object FullName)
+    Invoke-Signing $own
+    Write-Ok "Signed $($own.Count) files"
+} else {
+    Write-Host "UNSIGNED BUILD: no signing certificate was given (-SigningThumbprint or SQLSCHED_SIGN_THUMBPRINT)." -ForegroundColor Yellow
+}
+
 # ---------------------------------------------------------------------------
 # Install notes
 # ---------------------------------------------------------------------------
@@ -125,6 +158,7 @@ $offlineExeName = if ($offlineInstaller) { $offlineInstaller.Name } else { "SQLE
 @"
 SqlScheduler stack - offline install
 =====================================
+$(if (-not $SigningThumbprint) { "THIS BUILD IS NOT CODE SIGNED." })
 
 Everything needed is in this folder. No internet access is required on this machine.
 Run all of this from an elevated (Run as administrator) command prompt or PowerShell.

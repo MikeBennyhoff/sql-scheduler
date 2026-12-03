@@ -20,7 +20,8 @@ param(
     [string] $ReleaseDir,
     [switch] $TestNoServices,
     [switch] $SkipPackage,
-    [switch] $Quick                 # fast compression for the test loop; never ship it
+    [switch] $Quick,                # fast compression for the test loop; never ship it
+    [string] $SigningThumbprint = $env:SQLSCHED_SIGN_THUMBPRINT
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
@@ -32,7 +33,7 @@ if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found." }
 $offline = Get-ChildItem (Join-Path $here "offline") -Filter "SQLEXPR*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
 
 if (-not $SkipPackage) {
-    & (Join-Path $here "Build-ReleasePackage.ps1") -OutputDir $ReleaseDir -SkipOfflineInstallerCheck
+    & (Join-Path $here "Build-ReleasePackage.ps1") -OutputDir $ReleaseDir -SkipOfflineInstallerCheck -SigningThumbprint $SigningThumbprint
     if ($LASTEXITCODE -ne 0) { throw "Build-ReleasePackage.ps1 failed." }
 }
 
@@ -44,4 +45,12 @@ if ($Quick) { $isccArgs += "/DQuickBuild" }
 
 & $iscc @isccArgs (Join-Path $here "SqlScheduler.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed." }
+$setup = Join-Path $here "dist\SqlScheduler-Setup-$Version.exe"
+if ($SigningThumbprint -and (Test-Path $setup)) {
+    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint" -ErrorAction Stop
+    $signed = Set-AuthenticodeSignature -LiteralPath $setup -Certificate $cert -HashAlgorithm SHA256
+    if ($signed.Status -ne "Valid") { throw "Signing the setup program failed ($($signed.Status))." }
+} else {
+    Write-Host "The setup program is NOT code signed." -ForegroundColor Yellow
+}
 Get-ChildItem (Join-Path $here "dist") -Filter "SqlScheduler-Setup-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object { Write-Host "Built $($_.FullName) ($([math]::Round($_.Length/1MB,0)) MB)" -ForegroundColor Green }

@@ -15,4 +15,10 @@
   <ItemGroup>
     <ProjectReference Include="..\SqlScheduler.Core\SqlScheduler.Core.csproj" />
   </ItemGroup>
+  <!-- The self-contained build ships its own runtime, so pin it to a patched one instead of whatever the build PC's SDK carries (security review H7).
+       Only when publishing for a runtime, so a normal build and the tests still run on the installed runtime. -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+  </PropertyGroup>
+
 </Project>

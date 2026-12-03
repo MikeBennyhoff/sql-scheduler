@@ -327,10 +327,6 @@ begin
     Log := ExpandConstant('{app}\install.log');
     WizardForm.StatusLabel.Caption := 'Installing databases and Windows Services (this can take a few minutes)...';
 
-    // Password travels in the environment of the child process only; the script reads it and clears it.
-    SetEnvironmentVariableW('SQLSCHED_SVC_PASSWORD', AcctPage.Values[1]);
-    SetEnvironmentVariableW('SQLSCHED_SQL_PASSWORD', SqlPage.Values[1]);
-
 #ifdef OfflineSqlFile
     if WizardIsTaskSelected('installsql') then
     begin
@@ -351,13 +347,20 @@ begin
     // forever on a Get-Credential prompt inside a hidden window.
     Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\Install-SqlSchedulerStack.ps1') + '"' +
             ' -PublishedOnly -ServiceAccount "' + Trim(AcctPage.Values[0]) + '"' +
-            ' -SqlInstance "' + Trim(AcctPage.Values[2]) + '"' +
-            ' -WebPort ' + Trim(AcctPage.Values[3]);
+            ' -SqlInstance "' + Trim(AcctPage.Values[2]) + '"';
+    // on an upgrade the existing web address is kept unless a port was given (/WebPort) or typed over the default
+    if (not IsUpgrade) or (ExpandConstant('{param:WebPort|}') <> '') or (Trim(AcctPage.Values[3]) <> '5299') then
+      Args := Args + ' -WebPort ' + Trim(AcctPage.Values[3]);
+    if ExpandConstant('{param:AdoptExistingDatabase|0}') = '1' then Args := Args + ' -AdoptExistingDatabase';
     if Trim(SqlPage.Values[0]) <> '' then Args := Args + ' -SqlUser "' + Trim(SqlPage.Values[0]) + '"';
     if CreateAcctBox.Checked then Args := Args + ' -CreateServiceAccount';
     if IsUpgrade then Args := Args + ' -SkipSchema';
 
     Cmd := '/c ""' + PsExe() + '" ' + Args + ' >> "' + Log + '" 2>&1"';
+
+    // Set only now, so the SQL Express setup above never sees them. The script reads them and clears them.
+    SetEnvironmentVariableW('SQLSCHED_SVC_PASSWORD', AcctPage.Values[1]);
+    SetEnvironmentVariableW('SQLSCHED_SQL_PASSWORD', SqlPage.Values[1]);
     if not Exec(ExpandConstant('{cmd}'), Cmd, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, RC) or (RC <> 0) then
     begin
       StackStepFailed := True; StackStepLog := Log;

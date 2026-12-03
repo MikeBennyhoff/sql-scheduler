@@ -82,6 +82,42 @@ permissions: SYSTEM and Administrators full control, the service account read an
   survives. The rest of the folder is not checked: on a machine where it was open to others, delete it (the databases are
   separate) and install again.
 
+## Security rules and limits
+
+**Whoever can create or edit a job can run code as the service account.** Treat that right like the account itself. The service
+account must be an ordinary account (setup refuses built-in and administrator accounts), and it does not need `sysadmin`: do not
+use `Install-SqlExpress.ps1 -GrantSysadminTo` unless a job truly needs it.
+
+- **Files a job runs:** a PowerShell or Python script, the interpreter and a working directory set on the job must be changeable
+  only by administrators and the service account. Otherwise saving is refused and a run fails with the reason. (A `cmd` command
+  line is not parsed; set its working directory.) Folders made directly under `C:\` usually let every user change them.
+- **SQL connections** check the server's certificate unless the connection says "Trust this server's certificate". Connections that
+  existed before this version keep trusting. A server on the same computer is always accepted. Changing a SQL-login connection's
+  server, database, user, sign-in type or certificate setting needs the password again.
+- **CSV files** go to local fixed drives only, never Windows, Program Files or the install folder; set `Csv:AllowedFolders`
+  (in both apps' config) to narrow it further. Text that starts like a spreadsheet formula gets a leading apostrophe.
+- **Running at once:** at most `Scheduler:MaxConcurrentJobs` (8) jobs. A "Run anyway" job starts once per scheduled time.
+- **Housekeeping** (hourly, service config `Maintenance`): run history older than `HistoryDays` (90) or beyond
+  `HistoryRunsPerJob` (1000) is deleted; saved results of jobs deleted from this version on are removed after `OrphanResultDays` (30); a warning is
+  logged at `WarnDatabaseGb` (7).
+- **Existing databases** (including `Results`): setup uses one only if the account running setup or a `sysadmin` owns it, or with
+  `-AdoptExistingDatabase` (setup program: `/AdoptExistingDatabase=1`).
+- **Signing:** pass `-SigningThumbprint` (or set `SQLSCHED_SIGN_THUMBPRINT`) to `Build-Installer.ps1`; without it the build is
+  unsigned and says so. `build-info.json` records the source commit when the
+  folder is a git checkout.
+
+### What leaves the computer
+
+Email is off by default.
+
+- **Email (`Smtp:Enabled`)** sends to your mail server the job name, status, time and, unless `Smtp:IncludeJobOutput` is false,
+  the error text and job output. Mail is turned off if a user name is set without `EnableSsl`.
+
+### What uninstall leaves behind
+
+The databases (job definitions, history, encrypted passwords), the SQL logins and database role memberships, the local service
+account and its "Log on as a service" right, and the local group `SqlScheduler Admins`. Remove them by hand if wanted.
+
 ## Why a heartbeat table
 
 Windows' own "service is Running" status can lie — a hung thread still reports Running.
@@ -98,7 +134,9 @@ health check (or a human) can tell the service is actually alive by how fresh th
 
 The two services run as a Windows account of their own. Run from an **elevated** PowerShell in `install\`.
 
-No SQL Server yet? This downloads and installs SQL Server 2022 Express (you accept Microsoft's license terms by running it):
+No SQL Server yet? This downloads and installs SQL Server 2022 Express (you accept Microsoft's license terms by running it).
+The download is checked for a Microsoft signature. TCP/IP and SQL Server Browser are turned on only with
+`-EnableNetworkAccess`, which one machine does not need:
 
 ```powershell
 .\Install-SqlExpress.cmd
