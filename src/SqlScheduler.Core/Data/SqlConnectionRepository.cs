@@ -1,0 +1,130 @@
+using Dapper;
+using Microsoft.Data.SqlClient;
+using SqlScheduler.Core.Models;
+
+namespace SqlScheduler.Core.Data;
+
+public sealed class SqlConnectionRepository : ISqlConnectionRepository
+{
+    private readonly SchedulerDbOptions _options;
+
+    public SqlConnectionRepository(SchedulerDbOptions options) => _options = options;
+
+    private SqlConnection Open() => new(_options.ConnectionString);
+
+    public async Task<ConnectionDeleteResult> DeleteAsync(int connectionId, CancellationToken ct = default)
+    {
+        using var conn = Open();
+        var users = (await conn.QueryAsync<string>(new CommandDefinition(
+            "SELECT Name FROM dbo.ScheduledJobs WHERE ConnectionId = @connectionId ORDER BY Name", new { connectionId }, cancellationToken: ct))).ToList();
+        if (users.Count > 0) return new ConnectionDeleteResult(ConnectionDeleteOutcome.InUse, users);
+        try
+        {
+            var rows = await conn.ExecuteAsync(new CommandDefinition("DELETE FROM dbo.SqlConnections WHERE ConnectionId = @connectionId", new { connectionId }, cancellationToken: ct));
+            return ConnectionDeleteResult.Of(rows > 0 ? ConnectionDeleteOutcome.Deleted : ConnectionDeleteOutcome.NotFound);
+        }
+        catch (SqlException ex) when (ex.Number == 547)
+        {
+            // a job started using it between the check and the delete
+            var again = (await conn.QueryAsync<string>(new CommandDefinition("SELECT Name FROM dbo.ScheduledJobs WHERE ConnectionId = @connectionId ORDER BY Name", new { connectionId }, cancellationToken: ct))).ToList();
+            return new ConnectionDeleteResult(ConnectionDeleteOutcome.InUse, again);
+        }
+    }
+
+    public async Task<SqlConnectionProfile?> GetAsync(int connectionId, CancellationToken ct = default)
+    {
+        const string sql = """
+            SELECT ConnectionId, Name, ServerInstance, DatabaseName AS [Database], AuthMode, UserName,
+                   EncryptedPassword, LastTestedUtc, LastTestSucceeded, LastTestMessage
+            FROM dbo.SqlConnections WHERE ConnectionId = @connectionId
+            """;
+        using var conn = Open();
+        var row = await conn.QuerySingleOrDefaultAsync<ConnRow>(new CommandDefinition(sql, new { connectionId }, cancellationToken: ct));
+        return row is null ? null : ConnRow.ToModel(row);
+    }
+
+    public async Task<IReadOnlyList<SqlConnectionProfile>> ListAsync(CancellationToken ct = default)
+    {
+        const string sql = """
+            SELECT ConnectionId, Name, ServerInstance, DatabaseName AS [Database], AuthMode, UserName,
+                   EncryptedPassword, LastTestedUtc, LastTestSucceeded, LastTestMessage
+            FROM dbo.SqlConnections ORDER BY Name
+            """;
+        using var conn = Open();
+        var rows = await conn.QueryAsync<ConnRow>(new CommandDefinition(sql, cancellationToken: ct));
+        return rows.Select(ConnRow.ToModel).ToList();
+    }
+
+    public async Task<int> SaveAsync(SqlConnectionProfile profile, CancellationToken ct = default)
+    {
+        using var conn = Open();
+        if (profile.ConnectionId == 0)
+        {
+            const string insert = """
+                INSERT INTO dbo.SqlConnections (Name, ServerInstance, DatabaseName, AuthMode, UserName, EncryptedPassword)
+                OUTPUT INSERTED.ConnectionId
+                VALUES (@Name, @ServerInstance, @Database, @AuthMode, @UserName, @EncryptedPassword)
+                """;
+            return await conn.ExecuteScalarAsync<int>(new CommandDefinition(insert, ConnRow.FromModel(profile), cancellationToken: ct));
+        }
+
+        const string update = """
+            UPDATE dbo.SqlConnections SET
+                Name = @Name, ServerInstance = @ServerInstance, DatabaseName = @Database,
+                AuthMode = @AuthMode, UserName = @UserName, EncryptedPassword = @EncryptedPassword
+            WHERE ConnectionId = @ConnectionId
+            """;
+        await conn.ExecuteAsync(new CommandDefinition(update, ConnRow.FromModel(profile), cancellationToken: ct));
+        return profile.ConnectionId;
+    }
+
+    public async Task RecordTestResultAsync(int connectionId, bool succeeded, string message, DateTime testedUtc, CancellationToken ct = default)
+    {
+        const string sql = """
+            UPDATE dbo.SqlConnections
+            SET LastTestedUtc = @testedUtc, LastTestSucceeded = @succeeded, LastTestMessage = @message
+            WHERE ConnectionId = @connectionId
+            """;
+        using var conn = Open();
+        await conn.ExecuteAsync(new CommandDefinition(sql, new { connectionId, succeeded, message, testedUtc }, cancellationToken: ct));
+    }
+
+    private sealed class ConnRow
+    {
+        public int ConnectionId { get; set; }
+        public string Name { get; set; } = "";
+        public string ServerInstance { get; set; } = "";
+        public string Database { get; set; } = "";
+        public byte AuthMode { get; set; }
+        public string? UserName { get; set; }
+        public byte[]? EncryptedPassword { get; set; }
+        public DateTime? LastTestedUtc { get; set; }
+        public bool? LastTestSucceeded { get; set; }
+        public string? LastTestMessage { get; set; }
+
+        public static SqlConnectionProfile ToModel(ConnRow r) => new()
+        {
+            ConnectionId = r.ConnectionId,
+            Name = r.Name,
+            ServerInstance = r.ServerInstance,
+            Database = r.Database,
+            AuthMode = (SqlAuthMode)r.AuthMode,
+            UserName = r.UserName,
+            EncryptedPassword = r.EncryptedPassword,
+            LastTestedUtc = r.LastTestedUtc,
+            LastTestSucceeded = r.LastTestSucceeded,
+            LastTestMessage = r.LastTestMessage
+        };
+
+        public static object FromModel(SqlConnectionProfile p) => new
+        {
+            p.ConnectionId,
+            p.Name,
+            p.ServerInstance,
+            p.Database,
+            AuthMode = (byte)p.AuthMode,
+            p.UserName,
+            p.EncryptedPassword
+        };
+    }
+}

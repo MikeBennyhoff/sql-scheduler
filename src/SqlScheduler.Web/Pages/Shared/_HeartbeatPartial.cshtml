@@ -1,0 +1,28 @@
+@inject SqlScheduler.Core.Data.HeartbeatWriter Heartbeat
+@{
+    DateTime? lastTick = null;
+    string? error = null;
+    try { lastTick = await Heartbeat.ReadLastTickAsync(); }
+    catch (Exception ex) { error = ex.Message; }
+
+    var age = lastTick.HasValue ? DateTime.UtcNow - lastTick.Value : (TimeSpan?)null;
+    var stale = error is not null || !age.HasValue || age.Value > TimeSpan.FromSeconds(60);
+}
+<div class="heartbeat-row">
+    <div class="pulse-dot @(stale ? "stale" : "")"></div>
+    <div class="heartbeat-label">@(stale ? "Service unreachable" : "Service running")</div>
+</div>
+<div class="heartbeat-meta">
+    @if (error is not null)
+    {
+        <text>control DB unreachable</text>
+    }
+    else if (age.HasValue)
+    {
+        <text>last tick @((int)age.Value.TotalSeconds)s ago</text>
+    }
+    else
+    {
+        <text>no heartbeat recorded</text>
+    }
+</div>

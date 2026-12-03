@@ -1,0 +1,95 @@
+@page
+@model SqlScheduler.Web.Pages.Connections.EditModel
+@{
+    ViewData["Title"] = Model.IsNew ? "New connection" : "Edit connection";
+}
+
+<div class="topbar">
+    <div><h1>@(Model.IsNew ? "New connection" : "Edit connection")</h1></div>
+    <div class="topbar-actions">
+        <a class="btn" href="/Connections/Index">Back to connections</a>
+    </div>
+</div>
+
+<div class="content">
+    <div class="panel">
+        <form method="post" class="form-grid">
+            <input type="hidden" asp-for="Input.ConnectionId" />
+            <div asp-validation-summary="All" class="validation-summary"></div>
+
+            <div class="field">
+                <label>Name</label>
+                <input type="text" asp-for="Input.Name" placeholder="e.g. AcmeErp — Prod" />
+                <span asp-validation-for="Input.Name" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+
+            <div class="field-row">
+                <div class="field">
+                    <label>Server\Instance</label>
+                    <input type="text" asp-for="Input.ServerInstance" placeholder="SQLSCHED01\SQLEXPRESS" />
+                    <span asp-validation-for="Input.ServerInstance" style="color:var(--critical); font-size:12px;"></span>
+                </div>
+                <div class="field">
+                    <label>Database</label>
+                    <input type="text" asp-for="Input.Database" placeholder="AcmeErp" />
+                    <span asp-validation-for="Input.Database" style="color:var(--critical); font-size:12px;"></span>
+                </div>
+            </div>
+
+            <div class="field">
+                <label>Authentication</label>
+                <div class="type-tabs" style="grid-template-columns: 1fr 1fr;">
+                    <label class="type-tab @(Model.Input.AuthMode == SqlAuthMode.WindowsIntegrated ? "active" : "")">
+                        <input type="radio" asp-for="Input.AuthMode" value="@SqlAuthMode.WindowsIntegrated" />
+                        Windows integrated
+                    </label>
+                    <label class="type-tab @(Model.Input.AuthMode == SqlAuthMode.SqlLogin ? "active" : "")">
+                        <input type="radio" asp-for="Input.AuthMode" value="@SqlAuthMode.SqlLogin" />
+                        SQL login
+                    </label>
+                </div>
+            </div>
+
+            <div class="field" data-authmode="SqlLogin">
+                <label>Username</label>
+                <input type="text" asp-for="Input.UserName" placeholder="svc_scheduler" />
+                <span asp-validation-for="Input.UserName" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+            <div class="field" data-authmode="SqlLogin">
+                <label>Password @(!Model.IsNew ? Html.Raw("<span class=\"hint\">leave blank to keep the current one</span>") : null)</label>
+                <input type="password" asp-for="Input.Password" placeholder="••••••••••" />
+                <span asp-validation-for="Input.Password" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+
+            <div class="info-note">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+                Windows-integrated connections run as the scheduler's own service account — no password stored.
+                SQL logins are encrypted at rest (DPAPI), scoped to that same account.
+            </div>
+
+            <div class="form-actions">
+                <a class="btn" href="/Connections/Index">Cancel</a>
+                <button type="submit" class="btn btn-primary">Save connection</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+    function applyAuthVisibility() {
+        var selected = document.querySelector('input[name="Input.AuthMode"]:checked');
+        if (!selected) return;
+        var mode = selected.value;
+        document.querySelectorAll('[data-authmode]').forEach(function (el) {
+            el.style.display = el.getAttribute('data-authmode') === mode ? '' : 'none';
+        });
+        document.querySelectorAll('.type-tab').forEach(function (tab) {
+            var input = tab.querySelector('input');
+            if (input && input.name === 'Input.AuthMode') tab.classList.toggle('active', input.value === mode);
+        });
+    }
+    document.querySelectorAll('input[name="Input.AuthMode"]').forEach(function (r) {
+        r.addEventListener('change', applyAuthVisibility);
+    });
+    applyAuthVisibility();
+</script>

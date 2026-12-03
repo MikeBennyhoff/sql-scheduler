@@ -1,0 +1,11 @@
+bin/
+obj/
+*.user
+.vs/
+
+# Built installers and test output
+install/dist/
+install/offline/
+release/
+# holds connection strings and passwords
+appsettings.Production.json

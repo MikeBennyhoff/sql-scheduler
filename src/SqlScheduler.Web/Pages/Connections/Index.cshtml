@@ -1,0 +1,86 @@
+@page
+@model SqlScheduler.Web.Pages.Connections.IndexModel
+@{
+    ViewData["Title"] = "Connections";
+}
+
+<div class="topbar">
+    <div>
+        <h1>Connections</h1>
+        <div class="topbar-sub">@Model.Connections.Count registered</div>
+    </div>
+    <div class="topbar-actions">
+        <a class="btn btn-primary" href="/Connections/Edit">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            New connection
+        </a>
+    </div>
+</div>
+
+<div class="content">
+    @if (TempData["Flash"] is string flash)
+    {
+        <div class="flash @((TempData["FlashOk"] as bool? ?? true) ? "flash-ok" : "flash-bad")" role="status">@flash</div>
+    }
+    <div class="panel">
+        <div class="conn-grid">
+            @foreach (var c in Model.Connections)
+            {
+                <div class="conn-card">
+                    <div class="conn-card-head">
+                        <div style="display:flex; gap:10px;">
+                            <div class="conn-icon" style="@(c.LastTestSucceeded == false ? "background: var(--critical-soft); color: var(--critical);" : "")">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+                            </div>
+                            <div>
+                                <div class="conn-name">@c.Name</div>
+                                <div class="conn-target">@c.ServerInstance · @c.Database</div>
+                            </div>
+                        </div>
+                        @if (c.LastTestSucceeded == true)
+                        {
+                            <span class="conn-status conn-ok"><span class="dot"></span>Connected</span>
+                        }
+                        else if (c.LastTestSucceeded == false)
+                        {
+                            <span class="conn-status conn-bad"><span class="dot"></span>Failed</span>
+                        }
+                        else
+                        {
+                            <span class="conn-status" style="background: var(--disabled-soft); color: var(--text-faint);"><span class="dot" style="background:var(--text-faint);"></span>Untested</span>
+                        }
+                    </div>
+                    <div class="conn-meta-row"><span class="label">Auth</span><span class="val">@(c.AuthMode == SqlAuthMode.WindowsIntegrated ? "Windows integrated" : "SQL login · " + c.UserName)</span></div>
+                    <div class="conn-meta-row"><span class="label">Last tested</span><span class="val">@(c.LastTestedUtc.HasValue ? c.LastTestedUtc.Value.ToLocalTime().ToString("g") : "never")</span></div>
+                    @if (!string.IsNullOrWhiteSpace(c.LastTestMessage))
+                    {
+                        <div class="history-out" style="margin-top:-4px;">@c.LastTestMessage</div>
+                    }
+                    <div class="conn-card-foot">
+                        <form method="post" asp-page-handler="Test" asp-route-connectionId="@c.ConnectionId" style="flex:1;">
+                            <button type="submit" class="btn" style="width:100%;">Test</button>
+                        </form>
+                        <a class="btn" style="flex:1;" href="/Connections/Edit?connectionId=@c.ConnectionId">Edit</a>
+                        <form method="post" asp-page-handler="Delete" asp-route-connectionId="@c.ConnectionId" style="flex:1;"
+                              data-confirm="Delete the connection &quot;@c.Name&quot;? Its stored password is removed too. This cannot be undone." onsubmit="return confirm(this.dataset.confirm);">
+                            <button type="submit" class="btn btn-danger" style="width:100%;">Delete</button>
+                        </form>
+                    </div>
+                </div>
+            }
+            <a class="conn-add-card" href="/Connections/Edit">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                <span>Add connection</span>
+            </a>
+        </div>
+    </div>
+
+    <div class="panel">
+        <div class="panel-head"><h2>Credential storage</h2></div>
+        <div style="padding: 16px 18px; font-size: 12.5px; color: var(--text-dim); line-height: 1.6;">
+            SQL login passwords are encrypted at rest (DPAPI, scoped to the service account this scheduler
+            runs as) — never stored in plain text. Windows-integrated connections use the service account's
+            own identity and store no secret at all.
+        </div>
+    </div>
+</div>

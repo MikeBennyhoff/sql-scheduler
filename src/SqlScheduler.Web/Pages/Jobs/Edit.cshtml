@@ -1,0 +1,287 @@
+@page
+@model SqlScheduler.Web.Pages.Jobs.EditModel
+@{
+    ViewData["Title"] = Model.IsNew ? "New job" : "Edit job";
+}
+
+<div class="topbar">
+    <div><h1>@(Model.IsNew ? "New job" : "Edit job")</h1></div>
+    <div class="topbar-actions">
+        <a class="btn" href="/Jobs/Index">Back to jobs</a>
+    </div>
+</div>
+
+<div class="content">
+    <div class="panel">
+        <form method="post" class="form-grid">
+            <input type="hidden" asp-for="Input.JobId" />
+
+            <div asp-validation-summary="All" class="validation-summary"></div>
+
+            <div class="field">
+                <label>Job type</label>
+                <div class="type-tabs">
+                    @foreach (var t in Enum.GetValues<JobType>())
+                    {
+                        <label class="type-tab @(Model.Input.JobType == t ? "active" : "")">
+                            <input type="radio" asp-for="Input.JobType" value="@t" />
+                            @t.ToString()
+                        </label>
+                    }
+                </div>
+            </div>
+
+            <div class="field">
+                <label>Name</label>
+                <input type="text" asp-for="Input.Name" placeholder="e.g. Nightly sales ETL" />
+                <span asp-validation-for="Input.Name" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+
+            <div class="field" data-cmdlabel-for="Tsql" style="display:none;">
+                <label>T-SQL batch <span class="hint">the statement or EXEC this job runs</span></label>
+            </div>
+            <div class="field" data-cmdlabel-for="Cmd" style="display:none;">
+                <label>Command <span class="hint">the command line this job runs</span></label>
+            </div>
+            <div class="field" data-cmdlabel-for="PowerShell,Python" style="display:none;">
+                <label>Script path <span class="hint">the script this job runs</span></label>
+            </div>
+            <div class="field">
+                <textarea asp-for="Input.Command" rows="3"></textarea>
+                <span asp-validation-for="Input.Command" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+
+            <div class="field" data-jobtype="Tsql">
+                <label>Connection</label>
+                <select asp-for="Input.ConnectionId">
+                    <option value="">— select a connection —</option>
+                    @foreach (var c in Model.Connections)
+                    {
+                        <option value="@c.ConnectionId">@c.Name (@c.ServerInstance)</option>
+                    }
+                </select>
+                <span asp-validation-for="Input.ConnectionId" style="color:var(--critical); font-size:12px;"></span>
+                @if (!Model.Connections.Any())
+                {
+                    <div class="info-note">
+                        No connections registered yet. <a href="/Connections/Edit" style="color:inherit;">Add one</a> before saving a T-SQL job.
+                    </div>
+                }
+            </div>
+
+            <div class="field" data-jobtype="Tsql">
+                <label style="display:flex; align-items:center; gap:8px;">
+                    <input type="checkbox" asp-for="Input.SaveResults" style="width:auto;" />
+                    Save the rows this batch returns (SELECT results)
+                </label>
+                <div class="info-note">Off: the batch runs and its rows are discarded, as before. On: each result set is saved to its own table named after the job, with the run id and run time on every row.</div>
+            </div>
+            <div data-jobtype="Tsql" id="saveResultsOptions">
+                <div class="field">
+                    <label>Save into <span class="hint">default: the Results database on this scheduler's SQL Server</span></label>
+                    <select asp-for="Input.ResultTargetConnectionId">
+                        <option value="">Results database (default)</option>
+                        @foreach (var c in Model.Connections)
+                        {
+                            <option value="@c.ConnectionId">@c.Name (@c.ServerInstance / @c.Database)</option>
+                        }
+                    </select>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label>Keep rows for <span class="hint">days; 0 = forever</span></label>
+                        <input type="number" asp-for="Input.RetentionDays" />
+                        <span asp-validation-for="Input.RetentionDays" style="color:var(--critical); font-size:12px;"></span>
+                    </div>
+                    <div class="field">
+                        <label>Row limit <span class="hint">per result set, per run</span></label>
+                        <input type="number" asp-for="Input.MaxRows" />
+                        <span asp-validation-for="Input.MaxRows" style="color:var(--critical); font-size:12px;"></span>
+                    </div>
+                </div>
+                <div class="field" style="flex-direction: row; align-items: center; gap: 8px;">
+                    <input type="checkbox" asp-for="Input.ReplaceEachRun" style="width:auto;" />
+                    <label style="margin:0;">Replace the table each run <span class="hint">keep only the latest answer (off: every run is kept)</span></label>
+                </div>
+                <div class="field">
+                    <label>Also write a CSV file per run <span class="hint">optional: a full folder path, e.g. D:\Results</span></label>
+                    <input type="text" asp-for="Input.CsvFolder" placeholder="D:\Results" />
+                    <span asp-validation-for="Input.CsvFolder" style="color:var(--critical); font-size:12px;"></span>
+                </div>
+            </div>
+
+            <div class="field" data-jobtype="Tsql">
+                <label>When it runs <span class="hint">optional T-SQL session settings and retries</span></label>
+                <div class="field-row">
+                    <div class="field">
+                        <label>Retry after a temporary error <span class="hint">deadlock or dropped connection; extra attempts</span></label>
+                        <input type="number" asp-for="Input.RetryCount" />
+                    </div>
+                    <div class="field">
+                        <label>Wait between attempts <span class="hint">seconds</span></label>
+                        <input type="number" asp-for="Input.RetryDelaySeconds" />
+                    </div>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label>Isolation level</label>
+                        <select asp-for="Input.IsolationLevel">
+                            <option value="0">Server default</option>
+                            <option value="1">Read uncommitted</option>
+                            <option value="2">Read committed</option>
+                            <option value="3">Repeatable read</option>
+                            <option value="4">Snapshot</option>
+                            <option value="5">Serializable</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label>Lock timeout <span class="hint">seconds; blank = server default</span></label>
+                        <input type="number" asp-for="Input.LockTimeoutSeconds" />
+                    </div>
+                </div>
+                <label style="display:flex; align-items:center; gap:8px;"><input type="checkbox" asp-for="Input.XactAbort" style="width:auto;" /> SET XACT_ABORT ON <span class="hint">any error rolls back the open transaction</span></label>
+            </div>
+
+            <div class="field">
+                <label style="display:flex; align-items:center; gap:8px;">
+                    <input type="checkbox" asp-for="Input.NotifyOnFailure" style="width:auto;" />
+                    Email me when this job starts failing
+                </label>
+                <div class="info-note">One email when a run fails or times out after a good run, not one per failed run. Needs the Smtp section filled in on the scheduler service (appsettings.Production.json).</div>
+            </div>
+
+            <div class="field" data-jobtype="Tsql">
+                <label style="display:flex; align-items:center; gap:8px;">
+                    <input type="checkbox" asp-for="Input.SkipSyntaxCheck" style="width:auto;" />
+                    Skip the syntax check when saving
+                </label>
+                <div class="info-note">Saving checks the T-SQL's syntax on the chosen server (nothing is run). It cannot tell whether a table or column exists.</div>
+                <div style="margin-top:10px;">
+                    <button type="button" class="btn" id="testRunBtn">Test run</button>
+                    <label style="margin-left:10px;"><input type="checkbox" id="testRollback" checked style="width:auto;" /> roll back changes afterwards <span class="hint">(some statements cannot be rolled back)</span></label>
+                </div>
+                <div class="info-note">Test run executes the T-SQL on the chosen connection right now and shows the messages and the first 20 rows of each result set. It saves nothing.</div>
+                <div id="testOut" style="margin-top:10px;"></div>
+            </div>
+
+            <div class="field" data-jobtype="PowerShell,Python,Cmd">
+                <label>Arguments <span class="hint">optional</span></label>
+                <input type="text" asp-for="Input.Arguments" placeholder="--flag value" />
+            </div>
+
+            <div class="field" data-jobtype="Python">
+                <label>Interpreter <span class="hint">required — this job's venv</span></label>
+                <input type="text" asp-for="Input.InterpreterPath" placeholder="C:\venvs\myjob\Scripts\python.exe" />
+                <span asp-validation-for="Input.InterpreterPath" style="color:var(--critical); font-size:12px;"></span>
+                <div class="venv-note">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+                    Every Python job runs in its own venv — no shared interpreter fallback.
+                </div>
+            </div>
+
+            <div class="field-row">
+                <div class="field">
+                    <label>Schedule</label>
+                    <select asp-for="Input.ScheduleType">
+                        <option value="@ScheduleType.Interval">Interval</option>
+                        <option value="@ScheduleType.DailyTime">Daily at time</option>
+                        <option value="@ScheduleType.Cron">Cron expression</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>
+                        Value
+                        <span class="hint">seconds / HH:mm (UTC) / cron (UTC)</span>
+                    </label>
+                    <input type="text" asp-for="Input.ScheduleExpr" placeholder="900" />
+                    <span asp-validation-for="Input.ScheduleExpr" style="color:var(--critical); font-size:12px;"></span>
+                </div>
+            </div>
+
+            <div class="field-row">
+                <div class="field">
+                    <label>Timeout <span class="hint">seconds</span></label>
+                    <input type="number" asp-for="Input.TimeoutSeconds" />
+                </div>
+                <div class="field">
+                    <label>Working directory <span class="hint">optional</span></label>
+                    <input type="text" asp-for="Input.WorkingDirectory" />
+                </div>
+            </div>
+
+            <div class="field">
+                <label>On overlap</label>
+                <select asp-for="Input.OverlapPolicy">
+                    <option value="@OverlapPolicy.Skip">Skip this run</option>
+                    <option value="@OverlapPolicy.Queue">Queue and run after</option>
+                    <option value="@OverlapPolicy.RunAnyway">Run anyway</option>
+                </select>
+            </div>
+
+            <div class="field" style="flex-direction: row; align-items: center; gap: 8px;">
+                <input type="checkbox" asp-for="Input.Enabled" style="width:auto;" />
+                <label style="margin:0;">Enabled</label>
+            </div>
+
+            <div class="form-actions">
+                <a class="btn" href="/Jobs/Index">Cancel</a>
+                <button type="submit" class="btn btn-primary">Save job</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+    function applyJobTypeVisibility() {
+        var selected = document.querySelector('input[name="Input.JobType"]:checked');
+        if (!selected) return;
+        var type = selected.value;
+
+        document.querySelectorAll('[data-jobtype]').forEach(function (el) {
+            var types = el.getAttribute('data-jobtype').split(',');
+            el.style.display = types.indexOf(type) >= 0 ? '' : 'none';
+        });
+        document.querySelectorAll('[data-cmdlabel-for]').forEach(function (el) {
+            var types = el.getAttribute('data-cmdlabel-for').split(',');
+            el.style.display = types.indexOf(type) >= 0 ? '' : 'none';
+        });
+        document.querySelectorAll('.type-tab').forEach(function (tab) {
+            tab.classList.toggle('active', tab.querySelector('input').value === type);
+        });
+    }
+    document.querySelectorAll('input[name="Input.JobType"]').forEach(function (r) {
+        r.addEventListener('change', applyJobTypeVisibility);
+    });
+    applyJobTypeVisibility();
+
+    function applySaveResultsVisibility() {
+        var on = document.querySelector('input[name="Input.SaveResults"][type="checkbox"]');
+        var box = document.getElementById('saveResultsOptions');
+        var tsql = document.querySelector('input[name="Input.JobType"]:checked');
+        if (on && box && tsql && tsql.value === 'Tsql') box.style.display = on.checked ? '' : 'none';
+    }
+    document.querySelectorAll('input[name="Input.SaveResults"], input[name="Input.JobType"]').forEach(function (e) { e.addEventListener('change', applySaveResultsVisibility); });
+    applySaveResultsVisibility();
+
+    document.getElementById('testRunBtn').addEventListener('click', async function () {
+        var out = document.getElementById('testOut');
+        out.textContent = 'Running...';
+        var form = document.querySelector('form.form-grid');
+        var rb = document.getElementById('testRollback').checked;
+        try {
+            var r = await fetch(location.pathname + '?handler=Test&rollback=' + rb + (location.search ? '&' + location.search.substring(1) : ''), { method: 'POST', body: new FormData(form) });
+            var d = await r.json();
+            var h = '';
+            function esc(x) { return String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+            h += d.ok ? '<div class="info-note">Ran ' + d.batches + ' batch(es) OK' + (d.rolledBack ? ' (changes rolled back)' : '') + '.</div>'
+                      : '<div class="validation-summary">' + esc(d.error) + '</div>';
+            if (d.messages) h += '<pre style="white-space:pre-wrap;">' + esc(d.messages) + '</pre>';
+            (d.sets || []).forEach(function (s, i) {
+                h += '<div class="hint">Result set ' + (i + 1) + ': ' + s.total + ' row(s)' + (s.truncated ? ' (first ' + s.rows.length + ' shown)' : '') + '</div><div style="overflow:auto;"><table><thead><tr>' +
+                     s.columns.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+                     s.rows.map(function (row) { return '<tr>' + row.map(function (v) { return '<td>' + esc(v) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+            });
+            out.innerHTML = h;
+        } catch (e) { out.textContent = 'The test run could not be started: ' + e; }
+    });
+</script>

@@ -1,0 +1,149 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
+using SqlScheduler.Core.Data;
+using SqlScheduler.Core.Execution;
+using SqlScheduler.Core.Models;
+
+namespace SqlScheduler.Core.Scheduling;
+
+/// <summary>
+/// One poll tick: find due jobs, claim each (skipping overlap per its policy), run it
+/// through the matching executor, and always write history — a bad job must never
+/// take down the poll loop. This is the piece the Worker Service's BackgroundService
+/// calls on a timer; kept separate so it's unit-testable without a real timer/host.
+/// </summary>
+public sealed class JobDispatcher
+{
+    private readonly IJobRepository _jobs;
+    private readonly IReadOnlyList<IJobExecutor> _executors;
+    private readonly ILogger<JobDispatcher> _logger;
+    private readonly IJobFailureNotifier? _notifier;
+    private readonly ConcurrentDictionary<Task, byte> _inFlight = new();
+
+    /// <summary>How long to push the next run out when a job's schedule cannot be computed.</summary>
+    private static readonly TimeSpan BadScheduleRetry = TimeSpan.FromHours(1);
+
+    public JobDispatcher(IJobRepository jobs, IEnumerable<IJobExecutor> executors, ILogger<JobDispatcher> logger, IJobFailureNotifier? notifier = null)
+    {
+        _notifier = notifier;
+        _jobs = jobs;
+        _executors = executors.ToList();
+        _logger = logger;
+    }
+
+    /// <summary>Call once at service start, before the first tick. See <see cref="IJobRepository.RecoverInterruptedAsync"/>.</summary>
+    public Task RecoverAsync(DateTime nowUtc, CancellationToken ct = default) => _jobs.RecoverInterruptedAsync(nowUtc, ct);
+
+    /// <summary>Waits for jobs started by earlier ticks (used on shutdown so their history/flags are written, and by tests).</summary>
+    public async Task WaitForRunningJobsAsync(TimeSpan timeout)
+    {
+        var all = Task.WhenAll(_inFlight.Keys.ToArray());
+        await Task.WhenAny(all, Task.Delay(timeout));
+    }
+
+    public async Task RunDueJobsAsync(DateTime nowUtc, CancellationToken ct = default)
+    {
+        var due = await _jobs.GetDueJobsAsync(nowUtc, ct);
+        foreach (var job in due)
+        {
+            if (job.IsRunning && job.OverlapPolicy == OverlapPolicy.Skip)
+            {
+                _logger.LogInformation("Skipping job {JobName} (id {JobId}) — still running, overlap policy is Skip.", job.Name, job.JobId);
+                continue;
+            }
+
+            if (!await _jobs.TryClaimAsync(job.JobId, nowUtc, job.OverlapPolicy == OverlapPolicy.RunAnyway, ct))
+            {
+                // Queue: left due, so it starts on the first tick after the running copy finishes.
+                _logger.LogInformation("Job {JobName} (id {JobId}) is already running (or was claimed this tick) — not started.", job.Name, job.JobId);
+                continue;
+            }
+
+            // Fire-and-track: each job runs independently so one slow/stuck job never
+            // blocks the rest of this tick's due jobs.
+            var task = RunOneAsync(job, ct);
+            _inFlight[task] = 0;
+            _ = task.ContinueWith(t => _inFlight.TryRemove(t, out _), TaskScheduler.Default);
+        }
+    }
+
+    private async Task RunOneAsync(ScheduledJob job, CancellationToken ct)
+    {
+        // Everything after the claim must end in ReleaseAsync, whatever happens (database blip, bad
+        // schedule, service shutting down) — otherwise the job stays IsRunning and an OverlapPolicy.Skip
+        // job never runs again. Bookkeeping therefore uses CancellationToken.None, not the shutdown token.
+        var startUtc = DateTime.UtcNow;
+        long? historyId = null;
+        JobExecutionResult result;
+        try
+        {
+            historyId = await _jobs.AppendHistoryAsync(new JobHistoryEntry
+            {
+                JobId = job.JobId,
+                StartTime = startUtc,
+                Status = JobStatus.Running
+            }, CancellationToken.None);
+
+            job.RunId = historyId;
+            var executor = _executors.FirstOrDefault(e => e.CanExecute(job.JobType));
+            result = executor is null
+                ? new JobExecutionResult(JobStatus.Failed, null, null, $"No executor registered for job type {job.JobType}.")
+                : await executor.ExecuteAsync(job, ct);
+        }
+        catch (Exception ex)
+        {
+            // Executors are documented to never throw for job-side failures — this is a genuine
+            // host-side bug (or the history insert failed), but it must not strand the job.
+            _logger.LogError(ex, "Unexpected exception running job {JobName} (id {JobId}).", job.Name, job.JobId);
+            result = new JobExecutionResult(JobStatus.Failed, null, null, $"Unhandled executor exception: {ex.Message}");
+        }
+
+        var endUtc = DateTime.UtcNow;
+
+        if (historyId is not null)
+        {
+            try
+            {
+                await _jobs.CompleteHistoryAsync(historyId.Value, endUtc, result.Status, result.ExitCode, result.Output, result.ErrorMessage, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Could not write history for job {JobName} (id {JobId}); releasing the job anyway.", job.Name, job.JobId);
+            }
+        }
+
+        // One alert when a job STARTS failing (its previous run was not a failure), never one per failed run.
+        if (_notifier is not null && result.Status is JobStatus.Failed or JobStatus.TimedOut
+            && job.LastStatus is not (JobStatus.Failed or JobStatus.TimedOut))
+        {
+            try { await _notifier.NotifyAsync(job, result, endUtc, CancellationToken.None); }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not send the failure alert for job {JobName} (id {JobId}).", job.Name, job.JobId); }
+        }
+
+        DateTime nextRunUtc;
+        try
+        {
+            nextRunUtc = NextRunCalculator.ComputeNext(job, endUtc);
+        }
+        catch (Exception ex)
+        {
+            nextRunUtc = endUtc + BadScheduleRetry;
+            _logger.LogError(ex, "Job {JobName} (id {JobId}) has a schedule that cannot be computed ('{Expr}'); retrying in {Retry}. Fix the schedule on the Jobs page.",
+                job.Name, job.JobId, job.ScheduleExpr, BadScheduleRetry);
+        }
+
+        try
+        {
+            await _jobs.ReleaseAsync(job.JobId, endUtc, result.Status, nextRunUtc, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            // Last resort: the next service start clears the flag (RecoverAsync).
+            _logger.LogError(ex, "Could not release job {JobName} (id {JobId}); it will stay marked running until the service restarts.", job.Name, job.JobId);
+            return;
+        }
+
+        _logger.LogInformation("Job {JobName} (id {JobId}) finished with status {Status}, next run {NextRun:u}.",
+            job.Name, job.JobId, result.Status, nextRunUtc);
+    }
+}

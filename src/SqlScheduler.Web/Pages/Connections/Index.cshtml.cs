@@ -1,0 +1,61 @@
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.RazorPages;
+using Microsoft.Data.SqlClient;
+using SqlScheduler.Core.Data;
+using SqlScheduler.Core.Execution;
+using SqlScheduler.Core.Models;
+using SqlScheduler.Core.Security;
+
+namespace SqlScheduler.Web.Pages.Connections;
+
+public class IndexModel : PageModel
+{
+    private readonly ISqlConnectionRepository _connections;
+    private readonly ICredentialProtector _protector;
+
+    public IndexModel(ISqlConnectionRepository connections, ICredentialProtector protector)
+    {
+        _connections = connections;
+        _protector = protector;
+    }
+
+    public IReadOnlyList<SqlConnectionProfile> Connections { get; private set; } = Array.Empty<SqlConnectionProfile>();
+
+    public async Task OnGetAsync()
+    {
+        Connections = await _connections.ListAsync();
+    }
+
+    public async Task<IActionResult> OnPostDeleteAsync(int connectionId)
+    {
+        var result = await _connections.DeleteAsync(connectionId);
+        TempData["FlashOk"] = result.Outcome == ConnectionDeleteOutcome.Deleted;
+        TempData["Flash"] = result.Outcome switch
+        {
+            ConnectionDeleteOutcome.Deleted => "Connection deleted.",
+            ConnectionDeleteOutcome.InUse => "That connection is still used by " + (result.UsedByJobs.Count == 1 ? "this job" : $"these {result.UsedByJobs.Count} jobs") + ": " + string.Join(", ", result.UsedByJobs) + ". Delete or change those jobs first.",
+            _ => "That connection no longer exists."
+        };
+        return RedirectToPage();
+    }
+
+    public async Task<IActionResult> OnPostTestAsync(int connectionId)
+    {
+        var profile = await _connections.GetAsync(connectionId);
+        if (profile is not null)
+        {
+            try
+            {
+                var connectionString = ConnectionStringResolver.Resolve(profile, _protector);
+                await using var conn = new SqlConnection(connectionString);
+                await conn.OpenAsync();
+                await _connections.RecordTestResultAsync(connectionId, true, "Connected successfully.", DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                await _connections.RecordTestResultAsync(connectionId, false, ex.Message, DateTime.UtcNow);
+            }
+        }
+        return RedirectToPage();
+    }
+}

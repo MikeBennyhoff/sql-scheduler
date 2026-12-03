@@ -1,0 +1,75 @@
+@page
+@model SqlScheduler.Web.Pages.History.IndexModel
+@{
+    ViewData["Title"] = "History";
+}
+
+<div class="topbar">
+    <div>
+        <h1>History</h1>
+        <div class="topbar-sub">Most recent 100 runs</div>
+    </div>
+    <div class="topbar-actions">
+        <a class="btn" href="/History/Index">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+            Refresh
+        </a>
+    </div>
+</div>
+
+<div class="content">
+    <div class="panel">
+        <div class="panel-head"><h2>Run history</h2></div>
+        @if (!Model.Entries.Any())
+        {
+            <div style="padding: 32px 18px; text-align:center; color: var(--text-faint);">No runs recorded yet.</div>
+        }
+        else
+        {
+            <table>
+                <thead>
+                    <tr>
+                        <th>Time</th>
+                        <th>Job</th>
+                        <th>Type</th>
+                        <th>Duration</th>
+                        <th>Result</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var e in Model.Entries)
+                    {
+                        var duration = e.EndTime.HasValue ? (e.EndTime.Value - e.StartTime) : (TimeSpan?)null;
+                        <tr>
+                            <td class="next-run">@e.StartTime.ToLocalTime().ToString("g")</td>
+                            <td class="job-name">@e.JobName</td>
+                            <td><span class="type-badge"><span class="type-dot dot-@e.JobType.ToString().ToLowerInvariant()"></span>@e.JobType.ToString().ToLowerInvariant()</span></td>
+                            <td class="next-run">@(duration.HasValue ? duration.Value.ToString(@"m\:ss") : "running")</td>
+                            <td>
+                                @{
+                                    var cls = e.Status switch
+                                    {
+                                        JobStatus.Success => "status-success",
+                                        JobStatus.Failed or JobStatus.TimedOut => "status-failed",
+                                        JobStatus.Running => "status-running",
+                                        _ => "status-disabled"
+                                    };
+                                }
+                                <span class="status-pill @cls"><span class="dot"></span>@e.Status</span>
+                                @* both are shown when both exist: a failed job usually printed something before it failed *@
+                                @if (!string.IsNullOrWhiteSpace(e.Output))
+                                {
+                                    <div class="history-out">@e.Output.Trim()</div>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(e.ErrorMessage))
+                                {
+                                    <div class="history-out history-err">@e.ErrorMessage.Trim()</div>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        }
+    </div>
+</div>

@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SqlScheduler.Core/SqlScheduler.Core.csproj" />
+    <Project Path="src/SqlScheduler.Service/SqlScheduler.Service.csproj" />
+    <Project Path="src/SqlScheduler.Web/SqlScheduler.Web.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SqlScheduler.Core.Tests/SqlScheduler.Core.Tests.csproj" />
+  </Folder>
+</Solution>

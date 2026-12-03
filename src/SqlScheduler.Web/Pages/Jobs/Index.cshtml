@@ -1,0 +1,163 @@
+@page
+@model SqlScheduler.Web.Pages.Jobs.IndexModel
+@{
+    ViewData["Title"] = "Jobs";
+    var running = Model.Jobs.Count(j => j.IsRunning);
+    var failed24h = Model.Jobs.Count(j => j.LastStatus is JobStatus.Failed or JobStatus.TimedOut && j.LastRunEnd > DateTime.UtcNow.AddHours(-24));
+}
+
+<div class="topbar">
+    <div>
+        <h1>Jobs</h1>
+        <div class="topbar-sub">@Model.Jobs.Count job@(Model.Jobs.Count == 1 ? "" : "s") configured</div>
+    </div>
+    <div class="topbar-actions">
+        <a class="btn" href="/Jobs/Index">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+            Refresh
+        </a>
+        <a class="btn btn-primary" href="/Jobs/Edit">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            New job
+        </a>
+    </div>
+</div>
+
+<div class="content">
+    @if (TempData["Flash"] is string flash)
+    {
+        <div class="flash @((TempData["FlashOk"] as bool? ?? true) ? "flash-ok" : "flash-bad")" role="status">@flash</div>
+    }
+    <div class="summary-strip">
+        <div class="summary-card">
+            <div class="summary-top">
+                <div class="summary-figure">@Model.Jobs.Count(j => j.Enabled)</div>
+                <div class="summary-icon icon-accent">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>
+                </div>
+            </div>
+            <div class="summary-caption">Active jobs</div>
+        </div>
+        <div class="summary-card">
+            <div class="summary-top">
+                <div class="summary-figure">@running</div>
+                <div class="summary-icon icon-running">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                </div>
+            </div>
+            <div class="summary-caption">Running now</div>
+        </div>
+        <div class="summary-card">
+            <div class="summary-top">
+                <div class="summary-figure">@failed24h</div>
+                <div class="summary-icon icon-critical">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg>
+                </div>
+            </div>
+            <div class="summary-caption">Failed last 24h</div>
+        </div>
+        <div class="summary-card">
+            <div class="summary-top">
+                <div class="summary-figure">@Model.Jobs.Count(j => !j.Enabled)</div>
+                <div class="summary-icon icon-success">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 6 9 17l-5-5"/></svg>
+                </div>
+            </div>
+            <div class="summary-caption">Disabled</div>
+        </div>
+    </div>
+
+    <div class="panel">
+        <div class="panel-head"><h2>All jobs</h2></div>
+        @if (!Model.Jobs.Any())
+        {
+            <div style="padding: 32px 18px; text-align:center; color: var(--text-faint);">No jobs yet — create one to get started.</div>
+        }
+        else
+        {
+            <table>
+                <thead>
+                    <tr>
+                        <th>Job</th>
+                        <th>Type</th>
+                        <th>Schedule</th>
+                        <th>Last run</th>
+                        <th>Next run</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var job in Model.Jobs)
+                    {
+                        <tr>
+                            <td>
+                                <div class="job-name"><a href="/Jobs/Edit?jobId=@job.JobId">@job.Name</a></div>
+                                <div class="job-meta">@Truncate(job.Command, 60)</div>
+                            </td>
+                            <td>
+                                <span class="type-badge">
+                                    <span class="type-dot dot-@job.JobType.ToString().ToLowerInvariant()"></span>@job.JobType.ToString().ToLowerInvariant()
+                                </span>
+                            </td>
+                            <td class="next-run">@job.ScheduleExpr</td>
+                            <td>@StatusPill(job)</td>
+                            <td class="next-run">
+                                @if (!job.Enabled) { <text>—</text> }
+                                else if (job.IsRunning) { <text>running</text> }
+                                else if (job.NextRunTime.HasValue) { @job.NextRunTime.Value.ToLocalTime().ToString("g") }
+                                else { <text>pending</text> }
+                            </td>
+                            <td>
+                                <div class="row-actions">
+                                    <form method="post" asp-page-handler="RunNow" asp-route-jobId="@job.JobId" style="display:inline;">
+                                        <button type="submit" class="icon-btn" title="Run now" @(job.IsRunning ? "disabled" : "")>
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 4l14 8-14 8V4z"/></svg>
+                                        </button>
+                                    </form>
+                                    <form method="post" asp-page-handler="ToggleEnabled" asp-route-jobId="@job.JobId" asp-route-enable="@(!job.Enabled)" style="display:inline;">
+                                        <button type="submit" class="icon-btn" title="@(job.Enabled ? "Disable" : "Enable")">
+                                            @if (job.Enabled)
+                                            {
+                                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>
+                                            }
+                                            else
+                                            {
+                                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 4l14 8-14 8V4z"/></svg>
+                                            }
+                                        </button>
+                                    </form>
+                                    <a class="icon-btn" title="Edit" href="/Jobs/Edit?jobId=@job.JobId">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+                                    </a>
+                                    <form method="post" asp-page-handler="Delete" asp-route-jobId="@job.JobId" style="display:inline;"
+                                          data-confirm="Delete the job &quot;@job.Name&quot; and its run history? This cannot be undone." onsubmit="return confirm(this.dataset.confirm);">
+                                        <button type="submit" class="icon-btn icon-btn-danger" title="Delete" @(job.IsRunning ? "disabled" : "")>
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+                                        </button>
+                                    </form>
+                                </div>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        }
+    </div>
+</div>
+
+@functions {
+    string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+
+    IHtmlContent StatusPill(ScheduledJob job)
+    {
+        if (!job.Enabled) return new HtmlString("<span class=\"status-pill status-disabled\"><span class=\"dot\"></span>Disabled</span>");
+        if (job.IsRunning) return new HtmlString("<span class=\"status-pill status-running\"><span class=\"dot\"></span>Running</span>");
+        return job.LastStatus switch
+        {
+            JobStatus.Success => new HtmlString("<span class=\"status-pill status-success\"><span class=\"dot\"></span>Success</span>"),
+            JobStatus.Failed => new HtmlString("<span class=\"status-pill status-failed\"><span class=\"dot\"></span>Failed</span>"),
+            JobStatus.TimedOut => new HtmlString("<span class=\"status-pill status-timedout\"><span class=\"dot\"></span>Timed out</span>"),
+            _ => new HtmlString("<span class=\"status-pill status-disabled\"><span class=\"dot\"></span>Never run</span>")
+        };
+    }
+}

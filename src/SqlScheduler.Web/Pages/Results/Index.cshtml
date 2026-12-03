@@ -1,0 +1,63 @@
+@page
+@model SqlScheduler.Web.Pages.Results.IndexModel
+@{
+    ViewData["Title"] = "Results";
+}
+
+<div class="topbar">
+    <div>
+        <h1>Results</h1>
+        <div class="topbar-sub">Rows saved from T-SQL jobs (turn on "Save the rows this batch returns" on a job)</div>
+    </div>
+</div>
+
+<div class="content">
+    @if (Model.Message is not null)
+    {
+        <div class="info-note">@Model.Message</div>
+    }
+    <div class="panel">
+        <div class="panel-head"><h2>Saved tables</h2></div>
+        @if (!Model.Tables.Any())
+        {
+            <div style="padding: 32px 18px; text-align:center; color: var(--text-faint);">No results saved yet.</div>
+        }
+        else
+        {
+            <table>
+                <thead><tr><th>Job</th><th>Set</th><th>Table</th><th>Last run</th><th>Rows last run</th><th>Rows kept</th></tr></thead>
+                <tbody>
+                @foreach (var t in Model.Tables)
+                {
+                    <tr>
+                        <td class="job-name">@t.JobName</td>
+                        <td>@t.SetNo</td>
+                        <td><a href="/Results?table=@Uri.EscapeDataString(t.TableName)">results.@t.TableName</a></td>
+                        <td class="next-run">@(t.LastRunUtc?.ToLocalTime().ToString("g") ?? "-")</td>
+                        <td>@(t.LastRows?.ToString("N0") ?? "-")</td>
+                        <td>@t.TotalRows.ToString("N0")</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+    </div>
+
+    @if (Model.Preview is not null)
+    {
+        <div class="panel">
+            <div class="panel-head"><h2>results.@Model.Selected — latest run (@Model.PreviewRunId), first 200 rows</h2></div>
+            <div style="overflow:auto;">
+            <table>
+                <thead><tr>@foreach (System.Data.DataColumn col in Model.Preview.Columns) { <th>@col.ColumnName</th> }</tr></thead>
+                <tbody>
+                @foreach (System.Data.DataRow row in Model.Preview.Rows)
+                {
+                    <tr>@foreach (var v in row.ItemArray) { <td>@(v is DBNull ? "" : v)</td> }</tr>
+                }
+                </tbody>
+            </table>
+            </div>
+        </div>
+    }
+</div>

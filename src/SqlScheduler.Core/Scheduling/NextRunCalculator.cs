@@ -1,0 +1,47 @@
+using Cronos;
+using SqlScheduler.Core.Models;
+
+namespace SqlScheduler.Core.Scheduling;
+
+/// <summary>
+/// Pure computation of a job's next run time from its schedule. No I/O, no clock
+/// dependency beyond the passed-in <paramref name="nowUtc"/> — keeps this fully unit-testable.
+/// </summary>
+public static class NextRunCalculator
+{
+    public static DateTime ComputeNext(ScheduledJob job, DateTime nowUtc)
+    {
+        return job.ScheduleType switch
+        {
+            ScheduleType.Interval => ComputeInterval(job.ScheduleExpr, nowUtc),
+            ScheduleType.DailyTime => ComputeDailyTime(job.ScheduleExpr, nowUtc),
+            ScheduleType.Cron => ComputeCron(job.ScheduleExpr, nowUtc),
+            _ => throw new NotSupportedException($"Unknown schedule type: {job.ScheduleType}")
+        };
+    }
+
+    private static DateTime ComputeCron(string scheduleExpr, DateTime nowUtc)
+    {
+        var cron = CronExpression.Parse(scheduleExpr);
+        var next = cron.GetNextOccurrence(nowUtc, TimeZoneInfo.Utc);
+        if (next is null)
+            throw new FormatException($"Cron expression '{scheduleExpr}' has no future occurrence.");
+        return next.Value;
+    }
+
+    private static DateTime ComputeInterval(string scheduleExpr, DateTime nowUtc)
+    {
+        if (!int.TryParse(scheduleExpr, out var seconds) || seconds <= 0)
+            throw new FormatException($"Interval schedule expression must be a positive integer number of seconds, got '{scheduleExpr}'.");
+        return nowUtc.AddSeconds(seconds);
+    }
+
+    private static DateTime ComputeDailyTime(string scheduleExpr, DateTime nowUtc)
+    {
+        if (!TimeSpan.TryParse(scheduleExpr, out var timeOfDay))
+            throw new FormatException($"Daily-time schedule expression must be 'HH:mm' (or 'HH:mm:ss'), got '{scheduleExpr}'.");
+
+        var candidate = nowUtc.Date + timeOfDay;
+        return candidate > nowUtc ? candidate : candidate.AddDays(1);
+    }
+}
