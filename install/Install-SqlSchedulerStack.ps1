@@ -295,6 +295,30 @@ Assert-AccountExists $ServiceAccount
 # drive root inherits "any signed-in user may modify", so the folder gets its own permissions: SYSTEM and
 # Administrators full control, the service account read and run, nobody else anything.
 # ---------------------------------------------------------------------------
+# A link would send the permission changes to some other place on the machine. Any other reparse point is a cloud
+# placeholder (OneDrive and the like): files that change whenever the cloud copy does, so no place for a service.
+function Get-InstallItemProblem($Item) {
+    if ($Item.LinkType -in "Junction", "SymbolicLink", "HardLink") { return "link" }
+    if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return "cloud" }
+    $null
+}
+
+# A user who can rename or delete a folder ABOVE the install folder can swap the whole install, whatever its own permissions.
+function Find-RenameableParent([string] $Path) {
+    $everyone = "S-1-5-11", "S-1-5-32-545", "S-1-1-0"
+    $risky = [Security.AccessControl.FileSystemRights]"Delete, DeleteSubdirectoriesAndFiles"
+    $parent = Split-Path -Parent $Path
+    while ($parent) {
+        $rules = (Get-Acl -LiteralPath $parent).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if ($rules | Where-Object { $_.AccessControlType -eq "Allow" -and $everyone -contains $_.IdentityReference.Value -and
+                ($_.FileSystemRights -band $risky) -and -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) }) {
+            return $parent
+        }
+        $parent = Split-Path -Parent $parent
+    }
+    $null
+}
+
 function Protect-InstallFolder {
     param([string] $Path, [string] $Account, [string] $OwnerSid = "S-1-5-32-544")
 
@@ -304,6 +328,11 @@ function Protect-InstallFolder {
     }
     if (-not (Test-Path -LiteralPath $full)) { New-Item -ItemType Directory -Path $full -Force | Out-Null }
 
+    $open = Find-RenameableParent $full
+    if ($open) {
+        throw "Any signed-in user can rename or delete '$open', which holds $full, and so could swap the whole install. Nothing was changed. Install under Program Files, or in a folder directly under a drive such as C:\SqlScheduler."
+    }
+
     # Changing permissions takes them away from everything else in the folder, so it must hold only SqlScheduler.
     $ours = '^(Service|Web|db|offline|install\.log|README-Install\.txt|Install-(SqlExpress|SqlSchedulerStack)\.(ps1|cmd)|unins\d+\.(exe|dat|msg))$'
     $foreign = @(Get-ChildItem -LiteralPath $full -Force | Where-Object { $_.Name -notmatch $ours } | ForEach-Object { $_.Name })
@@ -311,13 +340,13 @@ function Protect-InstallFolder {
         throw "The install folder $full also holds: $(($foreign | Select-Object -First 5) -join ', '). Nothing was changed. Move those elsewhere or install into a folder of its own."
     }
 
-    # A link planted in a writable folder would send the permission changes below to some other place on the machine.
     $pending = New-Object System.Collections.Stack
     $pending.Push((Get-Item -LiteralPath $full -Force))
     while ($pending.Count) {
         $item = $pending.Pop()
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "$($item.FullName) is a link or junction. Nothing was changed. Remove it and run setup again."
+        switch (Get-InstallItemProblem $item) {
+            "link"  { throw "$($item.FullName) is a link or junction. Nothing was changed. Remove it and run setup again." }
+            "cloud" { throw "$full is kept in sync by OneDrive or a similar service ($($item.Name)). Nothing was changed. Copy the folder to a local folder that is not synced, for example C:\SqlScheduler, and run setup from there." }
         }
         if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -Force | ForEach-Object { $pending.Push($_) } }
     }
@@ -335,19 +364,6 @@ function Protect-InstallFolder {
     Invoke-Icacls @($full, "/reset", "/L", "/Q")
     Invoke-Icacls @($full, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*${serviceSid}:(OI)(CI)RX", "/Q")
     if (Get-ChildItem -LiteralPath $full -Force | Select-Object -First 1) { Invoke-Icacls @("$full\*", "/reset", "/T", "/L", "/Q") }
-
-    # Someone who can delete or rename a folder ABOVE this one can still swap the whole install. Say so.
-    $everyone = "S-1-5-11", "S-1-5-32-545", "S-1-1-0"
-    $risky = [Security.AccessControl.FileSystemRights]"Delete, DeleteSubdirectoriesAndFiles"
-    $parent = Split-Path -Parent $full
-    while ($parent -and (Split-Path -Parent $parent)) {
-        $rules = (Get-Acl -LiteralPath $parent).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        if ($rules | Where-Object { $_.AccessControlType -eq "Allow" -and $everyone -contains $_.IdentityReference.Value -and
-                ($_.FileSystemRights -band $risky) -and -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) }) {
-            Write-Host "  WARNING: any signed-in user can rename or delete '$parent', which holds the install folder. Install under Program Files or directly under a drive instead." -ForegroundColor Yellow
-        }
-        $parent = Split-Path -Parent $parent
-    }
 }
 
 # Before publishing or running anything from the folder.
@@ -359,6 +375,15 @@ Write-Ok "Only SYSTEM and Administrators can change it; $ServiceAccount can read
 # 2. Publish
 # ---------------------------------------------------------------------------
 if (-not $PublishedOnly) {
+    # Start from empty Service and Web folders, so no file from an earlier build (or put there by someone else) survives.
+    # The two config files are kept: the web app's Access list is read from its config below.
+    foreach ($n in "SqlScheduler.Web", "SqlScheduler") { Stop-Service -Name $n -Force -ErrorAction SilentlyContinue }
+    $keptConfig = @{}
+    foreach ($cfg in (Join-Path $servicePublishDir "appsettings.Production.json"), (Join-Path $webPublishDir "appsettings.Production.json")) {
+        if (Test-Path -LiteralPath $cfg) { $keptConfig[$cfg] = [IO.File]::ReadAllBytes($cfg) }
+    }
+    foreach ($d in $servicePublishDir, $webPublishDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+
     Write-Step "Publishing SqlScheduler.Service (self-contained win-x64)"
     dotnet publish (Join-Path $schedulerRepo "src\SqlScheduler.Service") `
         -c Release -r win-x64 --self-contained true -o $servicePublishDir
@@ -370,6 +395,7 @@ if (-not $PublishedOnly) {
         -c Release -r win-x64 --self-contained true -o $webPublishDir
     if ($LASTEXITCODE -ne 0) { throw "Publish failed for SqlScheduler.Web." }
     Write-Ok "Published to $webPublishDir"
+    foreach ($cfg in $keptConfig.Keys) { [IO.File]::WriteAllBytes($cfg, $keptConfig[$cfg]) }
 } else {
     Write-Step "Using existing published output under $InstallPath"
     foreach ($p in @($servicePublishDir, $webPublishDir)) {

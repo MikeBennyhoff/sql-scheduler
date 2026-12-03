@@ -96,6 +96,8 @@ var
   IsUpgrade: Boolean;
   StackStepFailed: Boolean;
   StackStepLog: String;
+  ServiceConfig, WebConfig: AnsiString;
+  HadServiceConfig, HadWebConfig: Boolean;
 
 procedure ExitProcess(uExitCode: Cardinal); external 'ExitProcess@kernel32.dll stdcall';
 
@@ -218,6 +220,35 @@ begin
   end;
 end;
 
+// The same list the install script accepts: what SqlScheduler itself puts in its folder.
+function IsOurName(Name: String): Boolean;
+var
+  L, Ext: String;
+begin
+  L := Lowercase(Name);
+  Ext := ExtractFileExt(L);
+  Result := (L = 'service') or (L = 'web') or (L = 'db') or (L = 'offline') or (L = 'install.log') or
+            (L = 'readme-install.txt') or (L = 'install-sqlexpress.ps1') or (L = 'install-sqlexpress.cmd') or
+            (L = 'install-sqlschedulerstack.ps1') or (L = 'install-sqlschedulerstack.cmd') or
+            ((Copy(L, 1, 5) = 'unins') and ((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg')));
+end;
+
+// The first entry in the folder that is not SqlScheduler's, or ''.
+function ForeignEntry(Path: String): String;
+var
+  F: TFindRec;
+begin
+  Result := '';
+  if FindFirst(Path + '\*', F) then
+  try
+    repeat
+      if (F.Name <> '.') and (F.Name <> '..') and not IsOurName(F.Name) then Result := F.Name;
+    until (Result <> '') or not FindNext(F);
+  finally
+    FindClose(F);
+  end;
+end;
+
 function Icacls(Args: String): Boolean;
 var
   RC: Integer;
@@ -225,11 +256,12 @@ begin
   Result := Exec(ExpandConstant('{sys}\icacls.exe'), Args, '', SW_HIDE, ewWaitUntilTerminated, RC) and (RC = 0);
 end;
 
-// A folder of its own, closed to ordinary users BEFORE any file is copied into it, so nothing can be swapped between the
-// copy and the elevated install step. The install script then adds the service account. Returns a refusal, or ''.
-function ProtectNewFolder(App: String): String;
+// Closes the folder to ordinary users BEFORE any file is copied into it, for a new install and an upgrade alike, so
+// nothing can be swapped between the copy and the elevated install step. The install script then adds the service
+// account. Returns a refusal, or ''.
+function ProtectInstallFolder(App: String): String;
 var
-  Q: String;
+  Q, Foreign: String;
 begin
   Result := '';
   if Length(App) <= 3 then
@@ -237,18 +269,22 @@ begin
     Result := 'SqlScheduler cannot be installed into the root of a drive. Choose a folder of its own.';
     Exit;
   end;
-  if DirExists(App) and not FolderIsEmpty(App) then
+  if DirExists(App) then
   begin
-    // an existing install is locked by the script; anything else is somebody's files, whose permissions we must not change
-    if not DirExists(App + '\Service') and not FileExists(App + '\Install-SqlSchedulerStack.ps1') then
-      Result := 'The folder ' + App + ' already holds other files. Choose an empty folder for SqlScheduler.';
-    Exit;
+    // changing permissions would take them away from somebody else's files too
+    Foreign := ForeignEntry(App);
+    if Foreign <> '' then
+    begin
+      Result := 'The folder ' + App + ' holds files that are not part of SqlScheduler (' + Foreign + '). Choose an empty folder for SqlScheduler.';
+      Exit;
+    end;
   end;
   Q := '"' + App + '"';
   if not ForceDirectories(App) or
-     not Icacls(Q + ' /setowner *S-1-5-32-544 /Q') or
-     not Icacls(Q + ' /reset /Q') or
-     not Icacls(Q + ' /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q') then
+     not Icacls(Q + ' /setowner *S-1-5-32-544 /T /L /Q') or
+     not Icacls(Q + ' /reset /L /Q') or
+     not Icacls(Q + ' /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q') or
+     (not FolderIsEmpty(App) and not Icacls('"' + App + '\*" /reset /T /L /Q')) then
     Result := 'Could not restrict the permissions on ' + App + '. Nothing was installed.';
 end;
 
@@ -259,7 +295,7 @@ var
   RC: Integer;
 begin
 #ifndef TestNoServices
-  Result := ProtectNewFolder(ExpandConstant('{app}'));
+  Result := ProtectInstallFolder(ExpandConstant('{app}'));
   if Result <> '' then Exit;
 #endif
   IsUpgrade := FileExists(ExpandConstant('{app}\Service\appsettings.Production.json'));
@@ -275,8 +311,19 @@ var
   RC: Integer;
 begin
 #ifndef TestNoServices
+  if CurStep = ssInstall then
+  begin
+    // Old files (from an earlier version, or put there while the folder was open to others) must not survive an upgrade.
+    // The two config files are kept: the install script reads the web app's Access list and rewrites both.
+    HadServiceConfig := LoadStringFromFile(ExpandConstant('{app}\Service\appsettings.Production.json'), ServiceConfig);
+    HadWebConfig := LoadStringFromFile(ExpandConstant('{app}\Web\appsettings.Production.json'), WebConfig);
+    DelTree(ExpandConstant('{app}\Service'), True, True, True);
+    DelTree(ExpandConstant('{app}\Web'), True, True, True);
+  end;
   if CurStep = ssPostInstall then
   begin
+    if HadServiceConfig then SaveStringToFile(ExpandConstant('{app}\Service\appsettings.Production.json'), ServiceConfig, False);
+    if HadWebConfig then SaveStringToFile(ExpandConstant('{app}\Web\appsettings.Production.json'), WebConfig, False);
     Log := ExpandConstant('{app}\install.log');
     WizardForm.StatusLabel.Caption := 'Installing databases and Windows Services (this can take a few minutes)...';
 

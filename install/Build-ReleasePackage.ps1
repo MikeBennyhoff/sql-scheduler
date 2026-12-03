@@ -153,6 +153,8 @@ account that ran setup, local administrators and members of the local group
 
 Setup closes this folder to everyone except SYSTEM, Administrators and the service
 account. Keep nothing else in it, and open install.log or config files elevated.
+Copy this folder to a local folder that is not synced by OneDrive, such as
+C:\SqlScheduler, before step 2: this folder becomes the install folder.
 
 Re-running either script later (e.g. after a config change) is safe: pass -SkipSchema
 to Install-SqlSchedulerStack.cmd to skip database/schema creation the second time.

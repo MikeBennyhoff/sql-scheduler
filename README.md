@@ -60,8 +60,10 @@ Whoever can use the web app can run code as the service account, so it is closed
 
 - **Windows sign-in** (Negotiate) on every page and static file. No anonymous access.
 - **Allowed:** members of the local group `SqlScheduler Admins` (created by the installer), local administrators, the accounts in
-  `Access:AllowedUsers`, and the account the web app runs as. A browser that is not elevated does not count as an administrator, so add people to the group;
-  a new membership applies at their next Windows sign-in.
+  `Access:AllowedUsers`, and the account the web app runs as. Do not rely on administrator rights to get in: whether they
+  count depends on the account and on elevation. Add people to the group; a new membership applies at their next Windows sign-in.
+- **Changing the list:** `Access:AllowedGroups` and `Access:AllowedUsers` in the web app's `appsettings.Production.json` (setup
+  writes them). A list given there replaces the default; an empty or missing list means the default.
 - **Host names:** `AllowedHosts` lists `localhost;127.0.0.1;[::1]`.
 - **Local only:** the app stops at start-up if it listens in plain http on a non-loopback address. Remote use needs an https address.
 
@@ -70,12 +72,15 @@ Whoever can use the web app can run code as the service account, so it is closed
 The services run what is in the install folder and the config files there hold passwords, so setup gives the folder its own
 permissions: SYSTEM and Administrators full control, the service account read and run, nobody else anything.
 
-- **Use a folder of its own.** Setup refuses a drive root or a folder holding other files. Keep job scripts, Python environments
-  and CSV output elsewhere (the service account cannot write inside the install folder).
+- **Use a local folder of its own.** Setup refuses a drive root, a folder holding other files, a folder kept in sync by OneDrive
+  or a similar service, and a folder whose parent any signed-in user can rename (so use Program Files or a folder directly under
+  a drive, such as `C:\SqlScheduler`). With `-PublishedOnly` the release folder itself becomes the install folder: copy it to
+  its permanent local place first. Keep job scripts, Python environments and CSV output elsewhere.
 - **Open `install.log` and the config files from an elevated editor.** Do not use Explorer's "Continue" button on the folder: it
   adds a permanent permission for your account.
-- **Files already changed before this setup run are not detected.** On a machine where the folder was writable by others,
-  delete it (the databases are separate) and install again.
+- **Upgrades replace the `Service` and `Web` folders** (their two config files are kept), so nothing left there by anyone else
+  survives. The rest of the folder is not checked: on a machine where it was open to others, delete it (the databases are
+  separate) and install again.
 
 ## Why a heartbeat table
 
