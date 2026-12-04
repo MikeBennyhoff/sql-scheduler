@@ -1,0 +1,142 @@
+name: release
+
+# Builds the downloadable files from the source in this repository, signs them with Azure Artifact Signing and
+# creates a DRAFT release. It never runs on its own: Actions, release, Run workflow. A draft is visible only to
+# people who can write to this repository; it becomes public when someone chooses Publish release.
+# The job uses the "release" environment, so a reviewer approves each run before anything is signed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, three numbers (no leading v)
+        type: string
+        required: true
+        default: 1.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Check the version and make the output folder
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Give a version like 1.0.0, not '$env:VERSION'." }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\out", "$env:RUNNER_TEMP\stage" | Out-Null
+          "OUT=$env:RUNNER_TEMP\out" >> $env:GITHUB_ENV
+          "STAGE=$env:RUNNER_TEMP\stage" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      # No password is stored: GitHub proves to Azure which repository and environment is running.
+      - name: Sign in to Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Test before anything is built
+        shell: pwsh
+        run: |
+          dotnet test tests/SqlScheduler.Core.Tests/SqlScheduler.Core.Tests.csproj --nologo
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+      - name: Build the release package
+        shell: pwsh
+        run: |
+          ./install/Build-ReleasePackage.ps1 -OutputDir $env:STAGE -SkipOfflineInstallerCheck
+          $readme = "$env:STAGE\README-Install.txt"
+          (Get-Content -LiteralPath $readme) -replace '^THIS BUILD IS NOT CODE SIGNED\.$', '' | Set-Content -LiteralPath $readme -Encoding utf8
+          Copy-Item -LiteralPath 'LICENSE', 'THIRD-PARTY-NOTICES.md' -Destination $env:STAGE
+      - name: Sign our programs and install scripts
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          files-folder: ${{ env.STAGE }}
+          files-folder-filter: SqlScheduler.*.exe,SqlScheduler.*.dll,Install-*.ps1
+          files-folder-recurse: true
+      - name: The signatures verify
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -LiteralPath $env:STAGE -Recurse -File | Where-Object { $_.Name -match '^(SqlScheduler\..*\.(exe|dll)|Install-.*\.ps1)$' } | ForEach-Object FullName)
+          if (-not $files.Count) { throw 'There is nothing to check.' }
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature -LiteralPath $f
+            if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "Not signed and timestamped: $f ($($s.Status))" }
+            "Signed: $(Split-Path -Leaf $f) by $($s.SignerCertificate.Subject)"
+          }
+      - name: Inno Setup 6 (makes the installer)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) { choco install innosetup --yes --no-progress }
+          if (-not (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) { throw 'Inno Setup 6 could not be installed.' }
+      - name: Make the setup program from the signed package
+        shell: pwsh
+        run: |
+          ./install/Build-Installer.ps1 -Version $env:VERSION -ReleaseDir $env:STAGE -SkipPackage
+          Copy-Item -LiteralPath "$PWD\install\dist\SqlScheduler-Setup-$env:VERSION.exe" -Destination $env:OUT
+      - name: Sign the setup program
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          files: ${{ env.OUT }}\SqlScheduler-Setup-${{ inputs.version }}.exe
+      - name: The setup signature verifies
+        shell: pwsh
+        run: |
+          $files = @("$env:OUT\SqlScheduler-Setup-$env:VERSION.exe")
+          if (-not $files.Count) { throw 'There is nothing to check.' }
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature -LiteralPath $f
+            if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { throw "Not signed and timestamped: $f ($($s.Status))" }
+            "Signed: $(Split-Path -Leaf $f) by $($s.SignerCertificate.Subject)"
+          }
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $sums = Get-ChildItem -LiteralPath $env:OUT -File | ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+          Set-Content -LiteralPath "$env:OUT\SHA256SUMS.txt" -Value $sums -Encoding ascii
+          $sums
+      - name: Record where the files were built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/out/*
+      - name: Create the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          $text = @(
+            '## SqlScheduler ' + $env:VERSION,
+            '',
+            '**Signed** by Bennyhoff Products And Services LLC: the setup program, the SqlScheduler programs and the install scripts.',
+            '',
+            'SQL Server Express is not included: install it first. The setup program has not been tried on a clean server.',
+            '',
+            'Windows may still warn on a new release until enough people have run it. Check a download against SHA256SUMS.txt.',
+            '',
+            "Built by GitHub Actions from commit $env:GITHUB_SHA."
+          )
+          Set-Content -LiteralPath $notes -Value $text -Encoding utf8
+          $assets = @(Get-ChildItem -LiteralPath $env:OUT -File | ForEach-Object FullName)
+          gh release create "v$env:VERSION" @assets --repo $env:GITHUB_REPOSITORY --draft --target $env:GITHUB_SHA --title "SqlScheduler $env:VERSION" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'The draft release was not created.' }
