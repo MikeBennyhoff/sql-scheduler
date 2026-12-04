@@ -102,7 +102,7 @@ use `Install-SqlExpress.ps1 -GrantSysadminTo` unless a job truly needs it.
   logged at `WarnDatabaseGb` (7).
 - **Existing databases** (including `Results`): setup uses one only if the account running setup or a `sysadmin` owns it, or with
   `-AdoptExistingDatabase` (setup program: `/AdoptExistingDatabase=1`).
-- **Signing:** pass `-SigningThumbprint` (or set `SQLSCHED_SIGN_THUMBPRINT`) to `Build-Installer.ps1`; without it the build is
+- **Signing:** the setup on the Releases page is signed by Bennyhoff Products And Services LLC. For your own build, pass `-SigningThumbprint` (or set `SQLSCHED_SIGN_THUMBPRINT`) to `Build-Installer.ps1`; without it the build is
   unsigned and says so. `build-info.json` records the source commit when the
   folder is a git checkout.
 
