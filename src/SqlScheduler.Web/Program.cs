@@ -26,10 +26,10 @@ builder.Services.AddScoped<IJobRepository, SqlJobRepository>();
 builder.Services.AddScoped<ISqlConnectionRepository, SqlConnectionRepository>();
 builder.Services.AddSingleton<HeartbeatWriter>();
 
+builder.Services.AddSingleton<RunAsAccountRepository>();
+builder.Services.AddHostedService<SqlScheduler.DatabaseStartup>();   // runs before the web server starts listening
+
 var app = builder.Build();
-await SqlConnectionRepository.EnsureSchemaAsync(app.Services.GetRequiredService<SchedulerDbOptions>());
-await app.Services.GetRequiredService<IResultSettingsRepository>().EnsureSchemaAsync();   // idempotent
-await app.Services.GetRequiredService<IJobOptionsRepository>().EnsureSchemaAsync();
 
 if (!app.Environment.IsDevelopment())
 {

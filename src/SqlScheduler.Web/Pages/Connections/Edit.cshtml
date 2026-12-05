@@ -38,16 +38,36 @@
 
             <div class="field">
                 <label>Authentication</label>
-                <div class="type-tabs" style="grid-template-columns: 1fr 1fr;">
+                <div class="type-tabs" style="grid-template-columns: 1fr 1fr 1fr;">
+                    <label class="type-tab @(Model.Input.AuthMode == SqlAuthMode.WindowsAccount ? "active" : "")">
+                        <input type="radio" asp-for="Input.AuthMode" value="@SqlAuthMode.WindowsAccount" />
+                        Windows account
+                    </label>
                     <label class="type-tab @(Model.Input.AuthMode == SqlAuthMode.WindowsIntegrated ? "active" : "")">
                         <input type="radio" asp-for="Input.AuthMode" value="@SqlAuthMode.WindowsIntegrated" />
-                        Windows integrated
+                        Scheduler's own account
                     </label>
                     <label class="type-tab @(Model.Input.AuthMode == SqlAuthMode.SqlLogin ? "active" : "")">
                         <input type="radio" asp-for="Input.AuthMode" value="@SqlAuthMode.SqlLogin" />
                         SQL login
                     </label>
                 </div>
+            </div>
+
+            <div class="field" data-authmode="WindowsAccount">
+                <label>Account (from Settings: Accounts)</label>
+                <select asp-for="Input.RunAsAccountId">
+                    <option value="">Choose an account</option>
+                    @foreach (var a in Model.Accounts)
+                    {
+                        <option value="@a.AccountId">@a.Label</option>
+                    }
+                </select>
+                <span asp-validation-for="Input.RunAsAccountId" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+            <div class="field" data-authmode="WindowsAccount">
+                <label>That account's password <span class="hint">asked every time you save, so nobody else can redirect your account</span></label>
+                <input type="password" data-name="Input.Password" autocomplete="off" />
             </div>
 
             <div class="field" data-authmode="SqlLogin">
@@ -73,6 +93,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
                 Windows-integrated connections run as the scheduler's own service account — no password stored.
                 SQL logins are encrypted at rest (DPAPI), scoped to that same account.
+                Anyone who can use this app or edit jobs can run SQL as any saved Windows account, even without its password.
             </div>
 
             <div class="form-actions">
@@ -89,7 +110,13 @@
         if (!selected) return;
         var mode = selected.value;
         document.querySelectorAll('[data-authmode]').forEach(function (el) {
-            el.style.display = el.getAttribute('data-authmode') === mode ? '' : 'none';
+            var shown = el.getAttribute('data-authmode') === mode;
+            el.style.display = shown ? '' : 'none';
+            // the hidden section's fields are not sent, so the two password boxes cannot get in each other's way
+            el.querySelectorAll('input, select').forEach(function (field) {
+                field.disabled = !shown;
+                if (field.dataset.name) field.name = field.dataset.name;
+            });
         });
         document.querySelectorAll('.type-tab').forEach(function (tab) {
             var input = tab.querySelector('input');

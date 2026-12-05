@@ -78,18 +78,25 @@ public static class TsqlPreview
 {
     public static async Task<PreviewResult> RunAsync(string connectionString, string script, JobOptions? options, bool rollback, int maxRows, int timeoutSeconds, CancellationToken ct)
     {
+        await using var connection = new SqlConnection(connectionString);
+        return await RunAsync(connection, connection.OpenAsync, script, options, rollback, maxRows, timeoutSeconds, ct);
+    }
+
+    /// <param name="open">How to open <paramref name="conn"/>: a connection that signs in with a saved account is opened by <see cref="ConnectionOpener"/>.</param>
+    public static async Task<PreviewResult> RunAsync(SqlConnection conn, Func<CancellationToken, Task> open, string script, JobOptions? options,
+        bool rollback, int maxRows, int timeoutSeconds, CancellationToken ct)
+    {
         var messages = new StringBuilder();
         var sets = new List<PreviewSet>();
         var batches = SqlBatchSplitter.Split(script);
         if (batches.Count == 0) return new PreviewResult(false, "The T-SQL is empty.", "", sets, 0, false);
 
-        await using var conn = new SqlConnection(connectionString);
         conn.InfoMessage += (_, e) => { if (messages.Length < OutputCapture.MaxChars) messages.AppendLine(e.Message); };
         SqlTransaction? tx = null;
         var rolledBack = false;
         try
         {
-            await conn.OpenAsync(ct);
+            await open(ct);
             var session = TsqlSupport.SessionSettings(options);
             if (session is not null) { await using var s = new SqlCommand(session, conn); await s.ExecuteNonQueryAsync(ct); }
             if (rollback) tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
@@ -131,6 +138,10 @@ public static class TsqlPreview
         {
             return new PreviewResult(false, "The test run was cancelled.", messages.ToString(), sets, batches.Count, await TryRollback(tx));
         }
+        catch (InvalidOperationException ex) when (conn.State == ConnectionState.Closed)   // a saved account that cannot be used
+        {
+            return new PreviewResult(false, ex.Message, messages.ToString(), sets, batches.Count, false);
+        }
     }
 
     private static async Task<bool> TryRollback(SqlTransaction? tx)
@@ -156,14 +167,19 @@ public static class TsqlSyntaxCheck
     /// <returns>Null when the connection could not be made (nothing was checked); otherwise the syntax errors found (empty = fine).</returns>
     public static async Task<IReadOnlyList<SyntaxIssue>?> CheckAsync(string connectionString, string script, CancellationToken ct)
     {
+        await using var connection = new SqlConnection(connectionString);
+        return await CheckAsync(connection, connection.OpenAsync, script, ct);
+    }
+
+    public static async Task<IReadOnlyList<SyntaxIssue>?> CheckAsync(SqlConnection conn, Func<CancellationToken, Task> open, string script, CancellationToken ct)
+    {
         // SET PARSEONLY takes effect while the text is parsed, so a script that mentions it could switch the check off and run
         if (script.Contains("PARSEONLY", StringComparison.OrdinalIgnoreCase))
             return [new SyntaxIssue("The script mentions PARSEONLY, so it cannot be checked safely and was not sent to the server. Tick \"Skip the syntax check\" to save it unchecked.")];
         var batches = SqlBatchSplitter.Split(script);
         var issues = new List<SyntaxIssue>();
-        await using var conn = new SqlConnection(connectionString);
-        try { await conn.OpenAsync(ct); }
-        catch (SqlException) { return null; }
+        try { await open(ct); }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException) { return null; }
         await using (var on = new SqlCommand("SET PARSEONLY ON;", conn)) await on.ExecuteNonQueryAsync(ct);
         for (var b = 0; b < batches.Count; b++)
         {

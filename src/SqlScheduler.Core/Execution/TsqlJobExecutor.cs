@@ -16,12 +16,15 @@ public sealed class TsqlJobExecutor : IJobExecutor
     private readonly IResultSettingsRepository? _resultSettings;
     private readonly ResultsDbOptions? _resultsDb;
     private readonly IJobOptionsRepository? _jobOptions;
+    private readonly ConnectionOpener _opener;
 
     public TsqlJobExecutor(ISqlConnectionRepository connections, ICredentialProtector protector,
-        IResultSettingsRepository? resultSettings = null, ResultsDbOptions? resultsDb = null, IJobOptionsRepository? jobOptions = null)
+        IResultSettingsRepository? resultSettings = null, ResultsDbOptions? resultsDb = null, IJobOptionsRepository? jobOptions = null,
+        RunAsAccountRepository? accounts = null)
     {
         _connections = connections;
         _protector = protector;
+        _opener = new ConnectionOpener(protector, accounts);
         _resultSettings = resultSettings;
         _resultsDb = resultsDb;
         _jobOptions = jobOptions;
@@ -44,7 +47,6 @@ public sealed class TsqlJobExecutor : IJobExecutor
         if (batches.Count == 0)
             return new JobExecutionResult(JobStatus.Failed, null, null, "The T-SQL job has no statements to run.");
 
-        var connectionString = ConnectionStringResolver.Resolve(profile, _protector, TsqlSupport.ApplicationName(job));
         var options = _jobOptions is null ? null : await _jobOptions.GetAsync(job.JobId, ct);
         var settings = _resultSettings is null ? null : await SafeGetSettingsAsync(job.JobId, ct);
         var attempts = 1 + Math.Max(0, options?.RetryCount ?? 0);
@@ -52,7 +54,7 @@ public sealed class TsqlJobExecutor : IJobExecutor
 
         for (var n = 1; ; n++)
         {
-            var a = await RunAttemptAsync(job, batches, connectionString, options, settings is { SaveResults: true } ? settings : null, messages, ct);
+            var a = await RunAttemptAsync(job, batches, profile, options, settings is { SaveResults: true } ? settings : null, messages, ct);
             if (a.Result.Status == JobStatus.Success || !a.Temporary || n >= attempts || ct.IsCancellationRequested) return a.Result;
 
             var delay = Math.Clamp(options?.RetryDelaySeconds ?? 10, 0, 3600);
@@ -61,10 +63,10 @@ public sealed class TsqlJobExecutor : IJobExecutor
         }
     }
 
-    private async Task<Attempt> RunAttemptAsync(ScheduledJob job, IReadOnlyList<SqlBatch> batches, string connectionString, JobOptions? options,
+    private async Task<Attempt> RunAttemptAsync(ScheduledJob job, IReadOnlyList<SqlBatch> batches, SqlConnectionProfile profile, JobOptions? options,
         ResultSettings? save, OutputCapture messages, CancellationToken ct)
     {
-        await using var connection = new SqlConnection(connectionString);
+        await using var connection = _opener.Create(profile, TsqlSupport.ApplicationName(job));
         connection.InfoMessage += (_, e) => messages.Append(e.Message + "\n");
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -73,7 +75,7 @@ public sealed class TsqlJobExecutor : IJobExecutor
         SqlBatch? current = null; var batchNo = 0;
         try
         {
-            await connection.OpenAsync(timeoutCts.Token);
+            await _opener.OpenAsync(connection, profile, timeoutCts.Token);
             var session = TsqlSupport.SessionSettings(options);
             if (session is not null)
             {
@@ -109,6 +111,11 @@ public sealed class TsqlJobExecutor : IJobExecutor
                 messages.Append($"The script returned {rowsReturned:N0} row(s) in {sets} result set(s). They were not saved: tick \"Save the rows this batch returns\" on the job to keep them.\n");
             return new Attempt(new JobExecutionResult(JobStatus.Success, 0, messages.ToString(), null), false, null);
         }
+        catch (InvalidOperationException ex) when (profile.AuthMode == SqlAuthMode.WindowsAccount && connection.State == System.Data.ConnectionState.Closed)
+        {
+            // the saved account could not be used: say why, and do not try again by itself
+            return new Attempt(new JobExecutionResult(JobStatus.Failed, null, messages.ToString(), ex.Message), false, null);
+        }
         catch (ResultSaveException ex)
         {
             return new Attempt(new JobExecutionResult(JobStatus.Failed, null, messages.ToString(), "Saving results failed: " + ex.Message), false, null);
@@ -133,23 +140,28 @@ public sealed class TsqlJobExecutor : IJobExecutor
     private async Task RunAndSaveAsync(ScheduledJob job, IReadOnlyList<SqlBatch> batches, SqlConnection connection, ResultSettings settings,
         OutputCapture messages, CancellationToken ct, Action<(SqlBatch batch, int no)> progress)
     {
-        string targetConnStr;
+        SqlConnectionProfile? targetProfile = null;
+        SqlConnection target;
         if (settings.TargetConnectionId is int cid)
         {
-            var profile = await _connections.GetAsync(cid, ct)
+            targetProfile = await _connections.GetAsync(cid, ct)
                 ?? throw new ResultSaveException($"The connection chosen for saving results (id {cid}) no longer exists.");
-            targetConnStr = ConnectionStringResolver.Resolve(profile, _protector, TsqlSupport.ApplicationName(job) + " (results)");
+            target = _opener.Create(targetProfile, TsqlSupport.ApplicationName(job) + " (results)");
         }
         else
         {
-            targetConnStr = _resultsDb?.ConnectionString
-                ?? throw new ResultSaveException("No Results database is configured (ConnectionStrings:ResultsDb). Re-run the installer, or choose another connection to save into.");
+            target = new SqlConnection(_resultsDb?.ConnectionString
+                ?? throw new ResultSaveException("No Results database is configured (ConnectionStrings:ResultsDb). Re-run the installer, or choose another connection to save into."));
         }
 
         var runUtc = DateTime.UtcNow;
-        await using var target = new SqlConnection(targetConnStr);
-        try { await target.OpenAsync(ct); }
-        catch (SqlException ex) { throw new ResultSaveException($"Cannot open the results database: {ex.Message}", ex); }
+        await using var disposeTarget = target;
+        try
+        {
+            if (targetProfile is null) await target.OpenAsync(ct);
+            else await _opener.OpenAsync(target, targetProfile, ct);
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException) { throw new ResultSaveException($"Cannot open the results database: {ex.Message}", ex); }
 
         var tx = (SqlTransaction)await target.BeginTransactionAsync(ct);
         var saved = new List<SavedResultSet>();

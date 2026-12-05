@@ -19,6 +19,10 @@ public static class ConnectionStringResolver
         if (!string.IsNullOrWhiteSpace(applicationName))
             csb.ApplicationName = applicationName.Length > 128 ? applicationName[..128] : applicationName;
 
+        // A plain connection string would sign in as the SERVICE account. Refuse: only ConnectionOpener can use another account.
+        if (profile.AuthMode == SqlAuthMode.WindowsAccount)
+            throw new InvalidOperationException($"Connection '{profile.Name}' signs in with a saved Windows account, which this action does not support yet.");
+
         if (profile.AuthMode == SqlAuthMode.WindowsIntegrated)
         {
             csb.IntegratedSecurity = true;
@@ -31,6 +35,24 @@ public static class ConnectionStringResolver
             csb.Password = protector.Unprotect(profile.EncryptedPassword);
         }
 
+        return csb.ConnectionString;
+    }
+
+    /// <summary>
+    /// For <see cref="ConnectionOpener"/> only: the string must be opened while signed in as the account. No pooling and no silent
+    /// reconnect, either of which would happen outside that sign-in.
+    /// </summary>
+    internal static string ForWindowsAccount(SqlConnectionProfile profile, string? applicationName)
+    {
+        var csb = new SqlConnectionStringBuilder
+        {
+            DataSource = profile.ServerInstance,
+            InitialCatalog = profile.Database,
+            TrustServerCertificate = profile.TrustServerCertificate || ConnectionRules.IsLocalServer(profile.ServerInstance),
+            IntegratedSecurity = true, Pooling = false, ConnectRetryCount = 0
+        };
+        if (!string.IsNullOrWhiteSpace(applicationName))
+            csb.ApplicationName = applicationName.Length > 128 ? applicationName[..128] : applicationName;
         return csb.ConnectionString;
     }
 }

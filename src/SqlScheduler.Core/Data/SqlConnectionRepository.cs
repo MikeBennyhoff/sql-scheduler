@@ -19,6 +19,8 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
         await conn.ExecuteAsync(new CommandDefinition("""
             IF OBJECT_ID(N'dbo.SqlConnections') IS NOT NULL AND COL_LENGTH(N'dbo.SqlConnections', N'TrustServerCertificate') IS NULL
                 ALTER TABLE dbo.SqlConnections ADD TrustServerCertificate BIT NOT NULL CONSTRAINT DF_SqlConnections_TrustServerCertificate DEFAULT 1;
+            IF OBJECT_ID(N'dbo.SqlConnections') IS NOT NULL AND COL_LENGTH(N'dbo.SqlConnections', N'RunAsAccountId') IS NULL
+                ALTER TABLE dbo.SqlConnections ADD RunAsAccountId INT NULL;
             """, cancellationToken: ct));
     }
 
@@ -45,7 +47,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
     {
         const string sql = """
             SELECT ConnectionId, Name, ServerInstance, DatabaseName AS [Database], AuthMode, UserName,
-                   EncryptedPassword, TrustServerCertificate, LastTestedUtc, LastTestSucceeded, LastTestMessage
+                   EncryptedPassword, TrustServerCertificate, RunAsAccountId, LastTestedUtc, LastTestSucceeded, LastTestMessage
             FROM dbo.SqlConnections WHERE ConnectionId = @connectionId
             """;
         using var conn = Open();
@@ -57,7 +59,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
     {
         const string sql = """
             SELECT ConnectionId, Name, ServerInstance, DatabaseName AS [Database], AuthMode, UserName,
-                   EncryptedPassword, TrustServerCertificate, LastTestedUtc, LastTestSucceeded, LastTestMessage
+                   EncryptedPassword, TrustServerCertificate, RunAsAccountId, LastTestedUtc, LastTestSucceeded, LastTestMessage
             FROM dbo.SqlConnections ORDER BY Name
             """;
         using var conn = Open();
@@ -65,26 +67,54 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
         return rows.Select(ConnRow.ToModel).ToList();
     }
 
+    /// <summary>
+    /// SQL that starts a transaction and ends the batch with <c>SELECT -1</c> when <c>@RunAsAccountId</c> names an account that
+    /// no longer exists. INVARIANT: the page checked the password of THAT id; if Replace gave the account a new id meanwhile,
+    /// saving the old id must fail, never land on the new password. UPDLOCK makes a Replace running now wait or finish first.
+    /// </summary>
+    internal const string BeginAndCheckRunAsAccount = """
+        SET XACT_ABORT ON;
+        BEGIN TRANSACTION;
+        IF @RunAsAccountId IS NOT NULL
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM dbo.RunAsAccounts WITH (UPDLOCK, HOLDLOCK) WHERE AccountId = @RunAsAccountId)
+            BEGIN
+                ROLLBACK;
+                SELECT -1;
+                RETURN;
+            END
+        END
+        """;
+
+    /// <exception cref="RunAsAccountGoneException">The chosen Run as account no longer exists (replaced or removed). Nothing saved.</exception>
     public async Task<int> SaveAsync(SqlConnectionProfile profile, CancellationToken ct = default)
     {
         using var conn = Open();
         if (profile.ConnectionId == 0)
         {
-            const string insert = """
-                INSERT INTO dbo.SqlConnections (Name, ServerInstance, DatabaseName, AuthMode, UserName, EncryptedPassword, TrustServerCertificate)
+            const string insert = BeginAndCheckRunAsAccount + """
+
+                INSERT INTO dbo.SqlConnections (Name, ServerInstance, DatabaseName, AuthMode, UserName, EncryptedPassword, TrustServerCertificate, RunAsAccountId)
                 OUTPUT INSERTED.ConnectionId
-                VALUES (@Name, @ServerInstance, @Database, @AuthMode, @UserName, @EncryptedPassword, @TrustServerCertificate)
+                VALUES (@Name, @ServerInstance, @Database, @AuthMode, @UserName, @EncryptedPassword, @TrustServerCertificate, @RunAsAccountId);
+                COMMIT;
                 """;
-            return await conn.ExecuteScalarAsync<int>(new CommandDefinition(insert, ConnRow.FromModel(profile), cancellationToken: ct));
+            var id = await conn.ExecuteScalarAsync<int>(new CommandDefinition(insert, ConnRow.FromModel(profile), cancellationToken: ct));
+            if (id == -1) throw new RunAsAccountGoneException(profile.RunAsAccountId ?? 0);
+            return id;
         }
 
-        const string update = """
+        const string update = BeginAndCheckRunAsAccount + """
+
             UPDATE dbo.SqlConnections SET
                 Name = @Name, ServerInstance = @ServerInstance, DatabaseName = @Database,
-                AuthMode = @AuthMode, UserName = @UserName, EncryptedPassword = @EncryptedPassword, TrustServerCertificate = @TrustServerCertificate
-            WHERE ConnectionId = @ConnectionId
+                AuthMode = @AuthMode, UserName = @UserName, EncryptedPassword = @EncryptedPassword, TrustServerCertificate = @TrustServerCertificate, RunAsAccountId = @RunAsAccountId
+            WHERE ConnectionId = @ConnectionId;
+            COMMIT;
+            SELECT 0;
             """;
-        await conn.ExecuteAsync(new CommandDefinition(update, ConnRow.FromModel(profile), cancellationToken: ct));
+        if (await conn.ExecuteScalarAsync<int>(new CommandDefinition(update, ConnRow.FromModel(profile), cancellationToken: ct)) == -1)
+            throw new RunAsAccountGoneException(profile.RunAsAccountId ?? 0);
         return profile.ConnectionId;
     }
 
@@ -109,6 +139,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
         public string? UserName { get; set; }
         public byte[]? EncryptedPassword { get; set; }
         public bool TrustServerCertificate { get; set; }
+        public int? RunAsAccountId { get; set; }
         public DateTime? LastTestedUtc { get; set; }
         public bool? LastTestSucceeded { get; set; }
         public string? LastTestMessage { get; set; }
@@ -123,6 +154,7 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
             UserName = r.UserName,
             EncryptedPassword = r.EncryptedPassword,
             TrustServerCertificate = r.TrustServerCertificate,
+            RunAsAccountId = r.RunAsAccountId,
             LastTestedUtc = r.LastTestedUtc,
             LastTestSucceeded = r.LastTestSucceeded,
             LastTestMessage = r.LastTestMessage
@@ -137,7 +169,8 @@ public sealed class SqlConnectionRepository : ISqlConnectionRepository
             AuthMode = (byte)p.AuthMode,
             p.UserName,
             p.EncryptedPassword,
-            p.TrustServerCertificate
+            p.TrustServerCertificate,
+            p.RunAsAccountId
         };
     }
 }

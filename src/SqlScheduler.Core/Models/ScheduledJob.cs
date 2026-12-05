@@ -27,6 +27,12 @@ public sealed class ScheduledJob
     /// <summary>Required when JobType == Tsql; which registered connection to run against.</summary>
     public int? ConnectionId { get; set; }
 
+    /// <summary>
+    /// CMD, PowerShell and Python jobs: the saved Windows account to run as; null = the service's own account. A value that no
+    /// longer matches an account (-1 after the account was replaced) makes the job fail: it is never run as the service instead.
+    /// </summary>
+    public int? RunAsAccountId { get; set; }
+
     public int TimeoutSeconds { get; set; } = 300;
     public OverlapPolicy OverlapPolicy { get; set; } = OverlapPolicy.Skip;
 

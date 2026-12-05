@@ -1,0 +1,74 @@
+@page
+@model SqlScheduler.Web.Pages.Settings.AccountsModel
+@{
+    ViewData["Title"] = "Accounts";
+}
+
+<div class="topbar">
+    <div>
+        <h1>Accounts</h1>
+        <div class="topbar-sub">Windows accounts for jobs. Test one before you use it.</div>
+    </div>
+</div>
+
+<div class="content">
+    @if (TempData["Flash"] is string flash)
+    {
+        <div class="flash @((TempData["FlashOk"] as bool? ?? true) ? "flash-ok" : "flash-bad")" role="status">@flash</div>
+    }
+
+    <div class="panel">
+        <div class="panel-head"><h2>Add an account</h2></div>
+        <form method="post" asp-page-handler="Save" autocomplete="off" style="padding: 16px 18px; display:grid; gap:12px; max-width:520px;">
+            <label>Name<br /><input type="text" name="Label" maxlength="100" required placeholder="Lab admin" style="width:100%;" /></label>
+            <label>User name<br /><input type="text" name="UserName" required placeholder="CONTOSO\jsmith  or  jsmith@contoso.com" autocomplete="off" style="width:100%;" /></label>
+            <div style="margin-top:-6px; font-size:12.5px; color: var(--text-dim); line-height:1.6;">
+                Either way works:<br />
+                <code>CONTOSO\jsmith</code> (domain, backslash, user name)<br />
+                <code>jsmith@contoso.com</code> (user name at domain)
+            </div>
+            <label>Password<br /><input type="password" name="Password" required autocomplete="new-password" style="width:100%;" /></label>
+            <label><input type="checkbox" name="Replace" value="true" /> Replace it, if an account with this name exists</label>
+            <div><button type="submit" class="btn btn-primary">Save</button></div>
+        </form>
+    </div>
+
+    @foreach (var row in Model.Rows)
+    {
+        var a = row.Account;
+        <div class="panel">
+            <div class="panel-head">
+                <h2>@a.Label</h2>
+                <span>@(a.LastTestOk == true ? "Passed" : a.LastTestOk == false ? "Failed" : "Not tested")</span>
+            </div>
+            <div style="padding: 16px 18px; display:grid; gap:10px;">
+                <div class="conn-meta-row"><span class="label">User</span><span class="val">@row.UserName</span></div>
+                <div class="conn-meta-row"><span class="label">Saved</span><span class="val">@a.CreatedUtc.ToLocalTime().ToString("g") by @a.CreatedBy</span></div>
+                @if (a.LastTestUtc is DateTime tested)
+                {
+                    <div class="conn-meta-row"><span class="label">Last test</span><span class="val">@tested.ToLocalTime().ToString("g") by @a.LastTestBy</span></div>
+                    <div class="history-out">@a.LastTestMessage</div>
+                }
+                <form method="post" asp-page-handler="Test" asp-route-accountId="@a.AccountId" style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+                    <input type="text" name="server" maxlength="200" placeholder="SQL Server (for example the listener name)" style="min-width:280px;" />
+                    <input type="password" name="serverTestPassword" autocomplete="off" placeholder="Password (needed to test a server)" style="min-width:240px;" />
+                    <label><input type="checkbox" name="trustCertificate" value="true" /> Trust the server certificate</label>
+                    <button type="submit" class="btn btn-primary">Test</button>
+                </form>
+                <form method="post" asp-page-handler="Delete" asp-route-accountId="@a.AccountId"
+                      data-confirm="Remove &quot;@a.Label&quot;? Its stored password is removed too." onsubmit="return confirm(this.dataset.confirm);">
+                    <button type="submit" class="btn btn-danger">Remove</button>
+                </form>
+            </div>
+        </div>
+    }
+
+    <div class="panel">
+        <div class="panel-head"><h2>How these are kept</h2></div>
+        <div style="padding: 16px 18px; line-height: 1.6;">
+            The user name and password are stored encrypted, and only the scheduler's own account can decrypt them. A password is
+            never shown again. <strong>Anyone who can edit jobs here can still use every saved account, even without its password.</strong>
+            Save only accounts you would trust all of them with, and keep that list short.
+        </div>
+    </div>
+</div>

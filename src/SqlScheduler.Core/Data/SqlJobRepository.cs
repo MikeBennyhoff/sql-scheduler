@@ -16,7 +16,7 @@ public sealed class SqlJobRepository : IJobRepository
     {
         const string sql = """
             SELECT JobId, Name, Enabled, ScheduleType, ScheduleExpr, JobType, Command, Arguments,
-                   WorkingDirectory, InterpreterPath, ConnectionId, TimeoutSeconds, OverlapPolicy,
+                   WorkingDirectory, InterpreterPath, ConnectionId, RunAsAccountId, TimeoutSeconds, OverlapPolicy,
                    IsRunning, LastRunStart, LastRunEnd, NextRunTime, LastStatus
             FROM dbo.ScheduledJobs
             WHERE Enabled = 1 AND (NextRunTime IS NULL OR NextRunTime <= @now)
@@ -30,7 +30,7 @@ public sealed class SqlJobRepository : IJobRepository
     {
         const string sql = """
             SELECT JobId, Name, Enabled, ScheduleType, ScheduleExpr, JobType, Command, Arguments,
-                   WorkingDirectory, InterpreterPath, ConnectionId, TimeoutSeconds, OverlapPolicy,
+                   WorkingDirectory, InterpreterPath, ConnectionId, RunAsAccountId, TimeoutSeconds, OverlapPolicy,
                    IsRunning, LastRunStart, LastRunEnd, NextRunTime, LastStatus
             FROM dbo.ScheduledJobs
             ORDER BY Name
@@ -40,32 +40,46 @@ public sealed class SqlJobRepository : IJobRepository
         return rows.Select(JobRow.ToModel).ToList();
     }
 
+    /// <exception cref="RunAsAccountGoneException">The chosen Run as account no longer exists (replaced or removed). Nothing saved.</exception>
     public async Task<int> SaveAsync(ScheduledJob job, CancellationToken ct = default)
     {
         using var conn = Open();
         if (job.JobId == 0)
         {
-            const string insert = """
+            const string insert = SqlConnectionRepository.BeginAndCheckRunAsAccount + """
+
                 INSERT INTO dbo.ScheduledJobs
                     (Name, Enabled, ScheduleType, ScheduleExpr, JobType, Command, Arguments,
-                     WorkingDirectory, InterpreterPath, ConnectionId, TimeoutSeconds, OverlapPolicy, NextRunTime)
+                     WorkingDirectory, InterpreterPath, ConnectionId, RunAsAccountId, TimeoutSeconds, OverlapPolicy, NextRunTime)
                 OUTPUT INSERTED.JobId
                 VALUES
                     (@Name, @Enabled, @ScheduleType, @ScheduleExpr, @JobType, @Command, @Arguments,
-                     @WorkingDirectory, @InterpreterPath, @ConnectionId, @TimeoutSeconds, @OverlapPolicy, @NextRunTime)
+                     @WorkingDirectory, @InterpreterPath, @ConnectionId, @RunAsAccountId, @TimeoutSeconds, @OverlapPolicy, @NextRunTime);
+                COMMIT;
                 """;
-            return await conn.ExecuteScalarAsync<int>(new CommandDefinition(insert, JobRow.FromModel(job), cancellationToken: ct));
+            var id = await conn.ExecuteScalarAsync<int>(new CommandDefinition(insert, JobRow.FromModel(job), cancellationToken: ct));
+            if (id == -1) throw new RunAsAccountGoneException(job.RunAsAccountId ?? 0);
+            return id;
         }
 
-        const string update = """
+        const string update = SqlConnectionRepository.BeginAndCheckRunAsAccount + """
+
+            IF OBJECT_ID(N'dbo.JobPastNames') IS NOT NULL
+                INSERT INTO dbo.JobPastNames (JobId, JobName)
+                SELECT j.JobId, j.Name FROM dbo.ScheduledJobs j
+                WHERE j.JobId = @JobId AND j.Name <> @Name
+                  AND NOT EXISTS (SELECT 1 FROM dbo.JobPastNames p WHERE p.JobId = j.JobId AND p.JobName = j.Name);
             UPDATE dbo.ScheduledJobs SET
                 Name = @Name, Enabled = @Enabled, ScheduleType = @ScheduleType, ScheduleExpr = @ScheduleExpr,
                 JobType = @JobType, Command = @Command, Arguments = @Arguments, WorkingDirectory = @WorkingDirectory,
-                InterpreterPath = @InterpreterPath, ConnectionId = @ConnectionId, TimeoutSeconds = @TimeoutSeconds,
+                InterpreterPath = @InterpreterPath, ConnectionId = @ConnectionId, RunAsAccountId = @RunAsAccountId, TimeoutSeconds = @TimeoutSeconds,
                 OverlapPolicy = @OverlapPolicy
-            WHERE JobId = @JobId
+            WHERE JobId = @JobId;
+            COMMIT;
+            SELECT 0;
             """;
-        await conn.ExecuteAsync(new CommandDefinition(update, JobRow.FromModel(job), cancellationToken: ct));
+        if (await conn.ExecuteScalarAsync<int>(new CommandDefinition(update, JobRow.FromModel(job), cancellationToken: ct)) == -1)
+            throw new RunAsAccountGoneException(job.RunAsAccountId ?? 0);
         return job.JobId;
     }
 
@@ -102,6 +116,11 @@ public sealed class SqlJobRepository : IJobRepository
                 IF OBJECT_ID(N'dbo.JobOptions') IS NOT NULL DELETE FROM dbo.JobOptions WHERE JobId = @jobId;
                 IF OBJECT_ID(N'dbo.DeletedJobs') IS NOT NULL
                     INSERT INTO dbo.DeletedJobs (JobId, JobName, DeletedUtc) SELECT JobId, Name, SYSUTCDATETIME() FROM dbo.ScheduledJobs WHERE JobId = @jobId;
+                IF OBJECT_ID(N'dbo.JobPastNames') IS NOT NULL AND OBJECT_ID(N'dbo.DeletedJobs') IS NOT NULL
+                BEGIN
+                    INSERT INTO dbo.DeletedJobs (JobId, JobName, DeletedUtc) SELECT JobId, JobName, SYSUTCDATETIME() FROM dbo.JobPastNames WHERE JobId = @jobId;
+                    DELETE FROM dbo.JobPastNames WHERE JobId = @jobId;
+                END
                 DELETE FROM dbo.ScheduledJobs WHERE JobId = @jobId;
                 SELECT 0;                                   -- deleted
             END
@@ -194,6 +213,7 @@ public sealed class SqlJobRepository : IJobRepository
         public string? WorkingDirectory { get; set; }
         public string? InterpreterPath { get; set; }
         public int? ConnectionId { get; set; }
+        public int? RunAsAccountId { get; set; }
         public int TimeoutSeconds { get; set; }
         public byte OverlapPolicy { get; set; }
         public bool IsRunning { get; set; }
@@ -215,6 +235,7 @@ public sealed class SqlJobRepository : IJobRepository
             WorkingDirectory = r.WorkingDirectory,
             InterpreterPath = r.InterpreterPath,
             ConnectionId = r.ConnectionId,
+            RunAsAccountId = r.RunAsAccountId,
             TimeoutSeconds = r.TimeoutSeconds,
             OverlapPolicy = (OverlapPolicy)r.OverlapPolicy,
             IsRunning = r.IsRunning,
@@ -237,6 +258,7 @@ public sealed class SqlJobRepository : IJobRepository
             j.WorkingDirectory,
             j.InterpreterPath,
             j.ConnectionId,
+            j.RunAsAccountId,
             j.TimeoutSeconds,
             OverlapPolicy = (byte)j.OverlapPolicy,
             j.NextRunTime

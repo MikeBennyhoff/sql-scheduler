@@ -50,7 +50,12 @@
                             <span class="conn-status" style="background: var(--disabled-soft); color: var(--text-faint);"><span class="dot" style="background:var(--text-faint);"></span>Untested</span>
                         }
                     </div>
-                    <div class="conn-meta-row"><span class="label">Auth</span><span class="val">@(c.AuthMode == SqlAuthMode.WindowsIntegrated ? "Windows integrated" : "SQL login · " + c.UserName)</span></div>
+                    <div class="conn-meta-row"><span class="label">Auth</span><span class="val">@(c.AuthMode switch
+{
+    SqlAuthMode.WindowsIntegrated => "Scheduler's own account",
+    SqlAuthMode.WindowsAccount => "Windows account · " + (c.RunAsAccountId is int a && Model.AccountLabels.TryGetValue(a, out var label) ? label : "missing"),
+    _ => "SQL login · " + c.UserName
+})</span></div>
                     <div class="conn-meta-row"><span class="label">Last tested</span><span class="val">@(c.LastTestedUtc.HasValue ? c.LastTestedUtc.Value.ToLocalTime().ToString("g") : "never")</span></div>
                     @if (!string.IsNullOrWhiteSpace(c.LastTestMessage))
                     {

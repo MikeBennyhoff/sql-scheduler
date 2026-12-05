@@ -84,7 +84,8 @@ permissions: SYSTEM and Administrators full control, the service account read an
 
 ## Security rules and limits
 
-**Whoever can create or edit a job can run code as the service account.** Treat that right like the account itself. The service
+**Whoever can create or edit a job can run code as the service account.** Treat that right like the account itself.
+The same people can use every Windows account saved under **Settings > Accounts**, without knowing its password. The service
 account must be an ordinary account (setup refuses built-in and administrator accounts), and it does not need `sysadmin`: do not
 use `Install-SqlExpress.ps1 -GrantSysadminTo` unless a job truly needs it.
 
@@ -94,14 +95,21 @@ use `Install-SqlExpress.ps1 -GrantSysadminTo` unless a job truly needs it.
 - **SQL connections** check the server's certificate unless the connection says "Trust this server's certificate". Connections that
   existed before this version keep trusting. A server on the same computer is always accepted. Changing a SQL-login connection's
   server, database, user, sign-in type or certificate setting needs the password again.
+- **Job files:** the script, interpreter, working folder and a Python virtual environment are checked. Files a script loads in turn
+  (a dot-sourced PowerShell file, a batch file named in a CMD command, a Python module from another folder) are not, so keep them in
+  folders only administrators and the service account can change.
 - **CSV files** go to local fixed drives only, never Windows, Program Files or the install folder; set `Csv:AllowedFolders`
   (in both apps' config) to narrow it further. Text that starts like a spreadsheet formula gets a leading apostrophe.
 - **Running at once:** at most `Scheduler:MaxConcurrentJobs` (8) jobs. A "Run anyway" job starts once per scheduled time.
 - **Housekeeping** (hourly, service config `Maintenance`): run history older than `HistoryDays` (90) or beyond
   `HistoryRunsPerJob` (1000) is deleted; saved results of jobs deleted from this version on are removed after `OrphanResultDays` (30); a warning is
   logged at `WarnDatabaseGb` (7).
-- **Existing databases** (including `Results`): setup uses one only if the account running setup or a `sysadmin` owns it, or with
-  `-AdoptExistingDatabase` (setup program: `/AdoptExistingDatabase=1`).
+- **Existing databases** (including `Results`): setup uses one only if the account running setup or a `sysadmin` owns it, nobody
+  besides the service is in `db_owner`, `db_ddladmin`, `db_datawriter`, `db_securityadmin` or `db_accessadmin` or has write grants,
+  and it has no triggers; otherwise only with `-AdoptExistingDatabase` (setup program: `/AdoptExistingDatabase=1`). On Azure SQL
+  Database the `SqlScheduler` database always needs that switch. When setup is run by a `sysadmin`, the databases it creates
+  or accepts are given `sa` as their owner (not on Azure SQL Database). An upgrade with the setup program checks only
+  `Results`.
 - **Signing:** the setup on the Releases page is signed by Bennyhoff Products And Services LLC. For your own build, pass `-SigningThumbprint` (or set `SQLSCHED_SIGN_THUMBPRINT`) to `Build-Installer.ps1`; without it the build is
   unsigned and says so. `build-info.json` records the source commit when the
   folder is a git checkout.

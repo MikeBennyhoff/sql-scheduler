@@ -2,6 +2,12 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SqlScheduler.Core\SqlScheduler.Core.csproj" />
+    <Compile Include="..\SqlScheduler.Service\DatabaseStartup.cs" Link="DatabaseStartup.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- shown by the What's new page -->
+    <Content Include="..\..\CHANGELOG.md" Link="CHANGELOG.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

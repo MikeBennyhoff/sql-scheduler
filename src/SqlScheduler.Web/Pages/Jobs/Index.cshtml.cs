@@ -9,13 +9,24 @@ public class IndexModel : PageModel
 {
     private readonly IJobRepository _jobs;
 
-    public IndexModel(IJobRepository jobs) => _jobs = jobs;
+    private readonly RunAsAccountRepository _accounts;
+    private HashSet<int> _accountIds = [];
+
+    public IndexModel(IJobRepository jobs, RunAsAccountRepository accounts)
+    {
+        _jobs = jobs;
+        _accounts = accounts;
+    }
+
+    /// <summary>The job is set to run as a saved Windows account that is gone (-1 after a Replace), so it cannot run.</summary>
+    public bool AccountMissing(ScheduledJob job) => job.RunAsAccountId is int id && !_accountIds.Contains(id);
 
     public IReadOnlyList<ScheduledJob> Jobs { get; private set; } = Array.Empty<ScheduledJob>();
 
     public async Task OnGetAsync()
     {
         Jobs = await _jobs.ListAllAsync();
+        _accountIds = (await _accounts.ListAsync()).Select(a => a.AccountId).ToHashSet();
     }
 
     public async Task<IActionResult> OnPostRunNowAsync(int jobId)

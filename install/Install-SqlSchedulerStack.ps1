@@ -145,19 +145,23 @@ function Invoke-SqlScriptFile {
     $connection = New-Object System.Data.SqlClient.SqlConnection($ConnectionString)
     try {
         $connection.Open()
+        # all or nothing: a SQL restart part way must not leave a half-built database that the next run refuses
+        $transaction = $connection.BeginTransaction()
         foreach ($batch in $batches) {
             $command = $connection.CreateCommand()
+            $command.Transaction = $transaction
             $command.CommandText = $batch
             $command.CommandTimeout = 120
             $command.ExecuteNonQuery() | Out-Null
         }
+        $transaction.Commit()
     }
     finally {
         $connection.Close()
     }
 }
 
-function Invoke-SqlScalar {
+function Invoke-SqlScalarOnce {
     param([string] $ConnectionString, [string] $Sql)
 
     Add-Type -AssemblyName "System.Data" -ErrorAction SilentlyContinue
@@ -173,7 +177,7 @@ function Invoke-SqlScalar {
     }
 }
 
-function Invoke-SqlNonQuery {
+function Invoke-SqlNonQueryOnce {
     param([string] $ConnectionString, [string] $Sql)
 
     Add-Type -AssemblyName "System.Data" -ErrorAction SilentlyContinue
@@ -187,6 +191,75 @@ function Invoke-SqlNonQuery {
     finally {
         $connection.Close()
     }
+}
+
+# A SQL Server setup or update running at the same time stops and restarts the instance under this script
+# (seen 2026-12-04: Windows Update installing a SQL Server security update part way through an install).
+function Get-SqlSetupProcess { @(Get-Process -Name "ScenarioEngine", "SQLServer20*-KB*" -ErrorAction SilentlyContinue) }
+
+function Wait-SqlSetupFinished([int] $TimeoutMinutes = 30, [int] $PollSeconds = 15) {
+    if (-not (Get-SqlSetupProcess)) { return }
+    Write-Host "  A SQL Server setup or update is running on this computer. Waiting for it to finish (up to $TimeoutMinutes minutes)..." -ForegroundColor Yellow
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    while (Get-SqlSetupProcess) {
+        if ((Get-Date) -ge $deadline) { throw "A SQL Server setup or update is still running on this computer after $TimeoutMinutes minutes. Let it finish, then run setup again." }
+        Start-Sleep -Seconds $PollSeconds
+    }
+}
+
+# Waits until no SQL Server setup is running AND the instance answers. A local instance that an update left stopped is started.
+function Wait-SqlServerReady([string] $ConnectionString, [string] $Instance, [int] $TimeoutMinutes = 5, [int] $PollSeconds = 10) {
+    Wait-SqlSetupFinished
+    $parts = $Instance.Split("\")
+    $service = $null
+    if ($parts[0] -in ".", "(local)", "localhost", $env:COMPUTERNAME) { $service = if ($parts.Count -gt 1) { "MSSQL`$$($parts[1])" } else { "MSSQLSERVER" } }
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    while ($true) {
+        try { Invoke-SqlScalarOnce -ConnectionString $ConnectionString -Sql "SELECT 1" | Out-Null; return }
+        catch {
+            # a refused login is never retried: repeating it can lock the account
+            if (-not (Test-SqlRestartError $_.Exception.Message)) { throw }
+            if ($service -and $parts[0] -ne "(local)" -and -not (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+                throw "There is no SQL Server instance '$Instance' on this computer. Check the instance name."
+            }
+            if ((Get-Date) -ge $deadline) { throw "SQL Server '$Instance' did not answer after $TimeoutMinutes minutes: $($_.Exception.Message)" }
+        }
+        if ($service) {
+            $s = Get-Service -Name $service -ErrorAction SilentlyContinue
+            if ($s -and "$($s.Status)" -eq "Stopped" -and "$($s.StartType)" -eq "Automatic") { Start-Service -Name $service -ErrorAction SilentlyContinue }
+        }
+        Start-Sleep -Seconds $PollSeconds
+        Wait-SqlSetupFinished
+    }
+}
+
+# Only what a restarting or updating SQL Server says. Anything else (a wrong login, bad SQL) fails at once.
+function Test-SqlRestartError([string] $Message) {
+    $Message -match "server shutdown or startup|SHUTDOWN is in progress|script upgrade mode|transport-level error|network-related or instance-specific|Connection Timeout Expired"
+}
+
+# The statements run through this are safe to repeat (each one checks before it creates).
+function Invoke-SqlWithRetry([string] $ConnectionString, [scriptblock] $Action) {
+    for ($try = 1; ; $try++) {
+        try { return (& $Action) }
+        catch {
+            if ($try -ge 3 -or -not (Test-SqlRestartError $_.Exception.Message)) { throw }
+            Write-Host "  SQL Server restarted during setup. Waiting for it, then trying again..." -ForegroundColor Yellow
+            $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($ConnectionString)
+            $b["Initial Catalog"] = "master"
+            Wait-SqlServerReady -ConnectionString $b.ConnectionString -Instance $b["Data Source"]
+        }
+    }
+}
+
+function Invoke-SqlScalar {
+    param([string] $ConnectionString, [string] $Sql)
+    Invoke-SqlWithRetry -ConnectionString $ConnectionString -Action { Invoke-SqlScalarOnce -ConnectionString $ConnectionString -Sql $Sql }
+}
+
+function Invoke-SqlNonQuery {
+    param([string] $ConnectionString, [string] $Sql)
+    Invoke-SqlWithRetry -ConnectionString $ConnectionString -Action { Invoke-SqlNonQueryOnce -ConnectionString $ConnectionString -Sql $Sql }
 }
 
 # ".\name" and "THISPC\name" are the same account; compare and look accounts up in one spelling.
@@ -207,6 +280,66 @@ function Assert-ServiceCredential([pscredential] $Credential, [string] $Account)
     }
 }
 
+# ".\name" and a bare name are local accounts; name@domain has no separate domain.
+function Split-SignInName([string] $Account) {
+    $n = $Account.Trim()
+    $slash = $n.IndexOf("\")
+    if ($slash -ge 0) { return @{ Domain = $n.Substring(0, $slash); User = $n.Substring($slash + 1) } }
+    if ($n.Contains("@")) { return @{ Domain = $null; User = $n } }
+    @{ Domain = "."; User = $n }
+}
+
+# The Win32 error of a Windows sign-in with this password: 0 = accepted. A network sign-in, so it needs no "Log on as a
+# service" right and starts nothing.
+function Get-SignInError([pscredential] $Credential) {
+    if (-not ("ServiceSignIn" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ServiceSignIn {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    public static int Check(string user, string domain, string password) {
+        IntPtr token;
+        if (!LogonUser(user, domain, password, 3, 0, out token)) return Marshal.GetLastWin32Error();
+        CloseHandle(token);
+        return 0;
+    }
+}
+"@
+    }
+    $parts = Split-SignInName $Credential.UserName
+    # [NullString]: PowerShell would otherwise pass an empty string, and name@domain needs a true null domain
+    $domain = if ($parts.Domain) { $parts.Domain } else { [NullString]::Value }
+    [ServiceSignIn]::Check($parts.User, $domain, $Credential.GetNetworkCredential().Password)
+}
+
+# 1385 (this sign-in type is not allowed for the account) is only said once the password was found right.
+function Assert-ServicePassword([pscredential] $Credential, [string] $Account) {
+    $code = Get-SignInError $Credential
+    if ($code -in 0, 1385) { return }
+    $why = (New-Object ComponentModel.Win32Exception($code)).Message
+    throw "Windows did not accept the password for $Account ($why). Nothing was changed. Check the password and run setup again."
+}
+
+# What a service waits for at startup (for example SQL Server), so that registering it again can keep it.
+function Get-ServiceDependencies([string] $Name) {
+    $item = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" -ErrorAction SilentlyContinue
+    @($item.DependOnService | Where-Object { $_ })
+}
+
+# The stored FailureActions value holds the number of actions in its fourth 32-bit field.
+function Test-HasRestartActions([byte[]] $FailureActions) {
+    [bool] ($FailureActions -and $FailureActions.Length -ge 16 -and [BitConverter]::ToUInt32($FailureActions, 12) -gt 0)
+}
+
+# The installer stops the services before it runs this script: a refusal must not leave them stopped.
+function Start-StoppedServices {
+    foreach ($n in "SqlScheduler", "SqlScheduler.Web") {
+        if (Get-Service -Name $n -ErrorAction SilentlyContinue) { Start-Service -Name $n -ErrorAction SilentlyContinue }
+    }
+}
+
 function Assert-AccountExists([string] $Account) {
     try { (New-Object System.Security.Principal.NTAccount(Get-QualifiedAccountName $Account)).Translate([System.Security.Principal.SecurityIdentifier]) | Out-Null }
     catch { throw "The account '$Account' does not exist. Nothing was changed. Create it first, or tick 'Create this local account' in setup (-CreateServiceAccount)." }
@@ -221,13 +354,55 @@ function Get-ServiceAccountProblem([string] $Sid, [string[]] $AdminSids) {
     $null
 }
 
-# An existing database keeps its owner, and the owner can add jobs at any time. Use one only when a sysadmin owns it.
-function Assert-DatabaseIsSafeToUse([string] $ConnectionString, [string] $Database) {
-    # safe: owned by whoever runs setup, or by a sysadmin. Azure SQL Database (engine edition 5) has no cross-database path, so no check there.
-    $state = [string](Invoke-SqlScalar -ConnectionString $ConnectionString -Sql "SELECT CASE WHEN DB_ID(N'$Database') IS NULL THEN 'missing' WHEN CAST(SERVERPROPERTY('EngineEdition') AS int) = 5 THEN 'safe' WHEN EXISTS (SELECT 1 FROM sys.databases WHERE name = N'$Database' AND (owner_sid = SUSER_SID() OR IS_SRVROLEMEMBER('sysadmin', SUSER_SNAME(owner_sid)) = 1)) THEN 'safe' ELSE 'unsafe' END")
-    if ($state -eq "unsafe" -and -not $AdoptExistingDatabase) {
-        throw "The database '$Database' already exists and its owner is not a sysadmin, so its owner could add jobs that run as the service account. Nothing was changed. Drop it, change its owner (ALTER AUTHORIZATION), or run again with -AdoptExistingDatabase if you trust the owner."
+# An existing database can already let someone add jobs that run as the service account: through its owner, through members
+# and grants inside it, or through a trigger. Use one only when none of that is there, or with -AdoptExistingDatabase.
+function Assert-DatabaseIsSafeToUse([string] $ConnectionString, [string] $Database, [string[]] $AllowedLogins = @()) {
+    $dbLit = $Database.Replace("'", "''")
+    $state = [string](Invoke-SqlScalar -ConnectionString $ConnectionString -Sql "SELECT CASE WHEN DB_ID(N'$dbLit') IS NULL THEN 'missing' WHEN CAST(SERVERPROPERTY('EngineEdition') AS int) = 5 THEN 'azure' WHEN EXISTS (SELECT 1 FROM sys.databases WHERE name = N'$dbLit' AND (owner_sid = 0x01 OR owner_sid = SUSER_SID() OR IS_SRVROLEMEMBER('sysadmin', SUSER_SNAME(owner_sid)) = 1)) THEN 'owner ok' ELSE 'owner' END")
+    if ($state -eq "missing") { return }
+    $problems = @()
+    if ($state -eq "azure") {
+        # Azure SQL Database has no cross-database path, so a trigger in Results cannot reach the jobs. The other two hold the jobs
+        # themselves, and setup cannot see who can change them there.
+        if ($Database -ne "Results") { $problems += "it is on Azure SQL Database, where setup cannot check who can change it" }
+    } else {
+        if ($state -eq "owner") { $problems += "its owner is not a sysadmin" }
+        # one line per finding: "login|what"; a trigger has no login
+        $found = [string](Invoke-SqlScalar -ConnectionString (New-ConnStr $Database $SqlUser $sqlAdminPassword) -Sql @'
+SELECT STUFF((SELECT N';' + x FROM (
+    SELECT ISNULL(SUSER_SNAME(m.sid), m.name) COLLATE DATABASE_DEFAULT + N'|is in ' + r.name COLLATE DATABASE_DEFAULT AS x
+    FROM sys.database_role_members rm
+    JOIN sys.database_principals r ON r.principal_id = rm.role_principal_id
+    JOIN sys.database_principals m ON m.principal_id = rm.member_principal_id
+    WHERE r.name IN (N'db_owner', N'db_ddladmin', N'db_datawriter', N'db_securityadmin', N'db_accessadmin') AND m.principal_id <> 1
+    UNION ALL
+    SELECT ISNULL(SUSER_SNAME(g.sid), g.name) COLLATE DATABASE_DEFAULT + N'|has ' + p.permission_name COLLATE DATABASE_DEFAULT
+    FROM sys.database_permissions p
+    JOIN sys.database_principals g ON g.principal_id = p.grantee_principal_id
+    WHERE p.state IN ('G', 'W') AND g.principal_id <> 1
+      AND p.permission_name IN (N'INSERT', N'UPDATE', N'DELETE', N'ALTER', N'CONTROL', N'TAKE OWNERSHIP', N'IMPERSONATE', N'EXECUTE',
+                                N'ALTER ANY SCHEMA', N'ALTER ANY USER', N'ALTER ANY ROLE', N'CREATE TABLE', N'CREATE PROCEDURE')
+    UNION ALL
+    SELECT N'|has the trigger ' + t.name COLLATE DATABASE_DEFAULT FROM sys.triggers t WHERE t.is_ms_shipped = 0
+) z FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N'')
+'@)
+        $allowed = @($AllowedLogins | Where-Object { $_ })
+        foreach ($row in ($found -split ";" | Where-Object { $_ })) {
+            $who, $what = $row -split "\|", 2
+            if (-not $who -or $who -notin $allowed) { $problems += ("$who $what").Trim() }
+        }
     }
+    if ($problems -and -not $AdoptExistingDatabase) {
+        throw "The database '$Database' already exists, and someone other than administrators and the service could add jobs that run as the service account: $($problems -join '; '). Nothing was changed. Drop it, fix this, or run again with -AdoptExistingDatabase if you trust them."
+    }
+    if ($problems) { Write-Host "  Using '$Database' although $($problems -join '; ') (-AdoptExistingDatabase)" -ForegroundColor Yellow }
+    elseif ($state -ne "azure") { Set-DatabaseOwnerToSa -ConnectionString $ConnectionString -Database $Database }
+}
+
+# sa as the owner, so the check above still passes after the account that ran setup is removed. Only a sysadmin can do it.
+function Set-DatabaseOwnerToSa([string] $ConnectionString, [string] $Database) {
+    $dbLit = $Database.Replace("'", "''")
+    Invoke-SqlNonQuery -ConnectionString $ConnectionString -Sql "IF CAST(SERVERPROPERTY('EngineEdition') AS int) <> 5 AND IS_SRVROLEMEMBER('sysadmin') = 1 AND EXISTS (SELECT 1 FROM sys.databases WHERE name = N'$dbLit' AND owner_sid <> 0x01) BEGIN DECLARE @sql nvarchar(max) = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(N'$dbLit') + N' TO ' + QUOTENAME(SUSER_SNAME(0x01)); EXEC (@sql); END"
 }
 
 # Setup owns only a few settings in each appsettings.Production.json. Everything else you added is kept.
@@ -277,6 +452,9 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 }
 Write-Ok "Running elevated"
 
+# before anything is changed
+Wait-SqlSetupFinished
+
 $servicePublishDir = Join-Path $InstallPath "Service"
 $webPublishDir     = Join-Path $InstallPath "Web"
 $schemaDir         = Join-Path $InstallPath "db"
@@ -297,13 +475,39 @@ if (-not $PublishedOnly) {
 # The EXE installer (SqlScheduler.iss) passes the password it collected in its wizard through this
 # environment variable -- never on the command line, where any process could read it. Run by hand
 # with it unset, the script prompts as before.
+# INVARIANT: when both services are already registered with this account and start the programs this setup installs, they stay
+# registered (never deleted), password typed or not. A typed password is checked, then only the password is changed.
+$registered = @("SqlScheduler", "SqlScheduler.Web" | ForEach-Object { (Get-CimInstance Win32_Service -Filter "Name='$_'" -ErrorAction SilentlyContinue).StartName } | Where-Object { $_ })
+$keepRegistration = $registered.Count -eq 2 -and -not ($registered | Where-Object { (Get-QualifiedAccountName $_) -ne (Get-QualifiedAccountName $ServiceAccount) })
+# ... and they point at the programs this setup installs: otherwise the old ones would be restarted and called updated
+foreach ($pair in @(@("SqlScheduler", (Join-Path $servicePublishDir "SqlScheduler.Service.exe")), @("SqlScheduler.Web", (Join-Path $webPublishDir "SqlScheduler.Web.exe")))) {
+    $path = "$((Get-CimInstance Win32_Service -Filter "Name='$($pair[0])'" -ErrorAction SilentlyContinue).PathName)".Trim().Trim('"')
+    if ($path -ne $pair[1]) { $keepRegistration = $false }
+}
+$cred = $null
 if ($env:SQLSCHED_SVC_PASSWORD) {
     $cred = New-Object System.Management.Automation.PSCredential($ServiceAccount, (ConvertTo-SecureString $env:SQLSCHED_SVC_PASSWORD -AsPlainText -Force))
     $env:SQLSCHED_SVC_PASSWORD = $null
-} else {
+} elseif (-not $keepRegistration) {
+    if ([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' }) {
+        # Run by the EXE installer (-NonInteractive): Get-Credential cannot prompt there and fails with a confusing error.
+        # Nothing has been changed by this script yet; start the services the installer stopped, then say plainly what is missing.
+        Start-StoppedServices
+        throw "The service account password is missing. Both services must be registered again (new install, other account, or other program folder), and that needs the password. Run setup again and type it, or set SQLSCHED_SVC_PASSWORD for a silent install."
+    }
     $cred = Get-Credential -UserName $ServiceAccount -Message "Password for the service account both services will run as"
 }
-Assert-ServiceCredential -Credential $cred -Account $ServiceAccount
+if ($cred -or -not $keepRegistration) {
+    Assert-ServiceCredential -Credential $cred -Account $ServiceAccount
+    # Checked BEFORE anything is stopped or deleted: a mistyped password used to leave both services re-registered and stopped.
+    # A local account this run is about to create has no password to check yet.
+    $name = Split-SignInName (Get-QualifiedAccountName $ServiceAccount)
+    $willCreate = $CreateServiceAccount -and $name.Domain -eq $env:COMPUTERNAME -and -not (Get-LocalUser -Name $name.User -ErrorAction SilentlyContinue)
+    if (-not $willCreate) {
+        try { Assert-ServicePassword -Credential $cred -Account $ServiceAccount }
+        catch { Start-StoppedServices; throw }
+    }
+}
 # "THISPC\name" means the same as ".\name"; the local-account steps below look for ".\".
 if ($ServiceAccount.StartsWith("$env:COMPUTERNAME\", [StringComparison]::OrdinalIgnoreCase)) {
     $ServiceAccount = ".\" + $ServiceAccount.Substring($env:COMPUTERNAME.Length + 1)
@@ -311,7 +515,7 @@ if ($ServiceAccount.StartsWith("$env:COMPUTERNAME\", [StringComparison]::Ordinal
 
 # Optional (EXE installer checkbox): create the local service account when it does not exist yet.
 # Never done unless asked -- a missing account otherwise fails later with a clear "account not found".
-if ($CreateServiceAccount -and $ServiceAccount.StartsWith(".\")) {
+if ($CreateServiceAccount -and -not $keepRegistration -and $ServiceAccount.StartsWith(".\")) {
     $localName = $ServiceAccount.Substring(2)
     if (-not (Get-LocalUser -Name $localName -ErrorAction SilentlyContinue)) {
         Write-Step "Creating local account $localName"
@@ -465,15 +669,38 @@ $env:SQLSCHED_SQL_PASSWORD = $null
 if ($SqlUser -and -not $sqlAdminPassword) { throw "-SqlUser needs the password in the SQLSCHED_SQL_PASSWORD environment variable." }
 $schedulerConnStr  = New-ConnStr "SqlScheduler"      $SqlUser $sqlAdminPassword
 $masterConnStr     = New-ConnStr "master"            $SqlUser $sqlAdminPassword
+# who may already be in the databases on a re-run: the service's own login, the SQL-login mode app login, and whoever runs setup
+$knownLogins = @("sqlscheduler_app", $SqlUser, [Security.Principal.WindowsIdentity]::GetCurrent().Name,
+    $(if ($ServiceAccount.StartsWith(".\")) { "$env:COMPUTERNAME\" + $ServiceAccount.Substring(2) } else { $ServiceAccount }))
+# Changing the service account: the one the service is registered with now was put in the databases by an earlier setup.
+# It is accepted here and removed from them once the new account is in.
+$previousAccount = (Get-CimInstance Win32_Service -Filter "Name='SqlScheduler'" -ErrorAction SilentlyContinue).StartName
+if ($previousAccount) { $previousAccount = Get-QualifiedAccountName $previousAccount; $knownLogins += $previousAccount }
+$accountChanged = $previousAccount -and $previousAccount -ne (Get-QualifiedAccountName $ServiceAccount)
+# Old accounts still to be removed are remembered here (only administrators can write it) until the removal has happened, so a
+# setup that fails half way through a change can simply be run again.
+$stateKey = "HKLM:\SOFTWARE\SqlScheduler"
+$pending = @()
+if (Test-Path $stateKey) { $pending = @((Get-ItemProperty -Path $stateKey -ErrorAction SilentlyContinue).AccountsToRemove | Where-Object { $_ }) }
+if ($accountChanged) { $pending += $previousAccount }
+$oldAccounts = @($pending | Sort-Object -Unique | Where-Object { $_ -ne (Get-QualifiedAccountName $ServiceAccount) })
+$knownLogins += $oldAccounts
+
+Wait-SqlServerReady -ConnectionString $masterConnStr -Instance $SqlInstance
+
+if ($accountChanged) {
+    Write-Host "  The service account changes from $previousAccount. Saved SQL login and Windows account passwords cannot be read by the new account: type them again in the web page." -ForegroundColor Yellow
+}
 
 if (-not $SkipSchema) {
     foreach ($p in @($schedulerSchemaPath)) {
         if (-not (Test-Path $p)) { throw "Schema script not found: $p" }
     }
 
-    Assert-DatabaseIsSafeToUse -ConnectionString $masterConnStr -Database "SqlScheduler"
+    Assert-DatabaseIsSafeToUse -ConnectionString $masterConnStr -Database "SqlScheduler" -AllowedLogins $knownLogins
     Write-Step "Creating databases on $SqlInstance"
     Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF DB_ID('SqlScheduler') IS NULL CREATE DATABASE [SqlScheduler]"
+    Set-DatabaseOwnerToSa -ConnectionString $masterConnStr -Database "SqlScheduler"
     Write-Ok "Database present"
 
     Write-Step "Deploying SqlScheduler schema"
@@ -519,11 +746,12 @@ if (-not $SqlUser) {
 # ---------------------------------------------------------------------------
 Write-Step "Results database"
 $resultsConnStr = New-ConnStr "Results" $SqlUser $sqlAdminPassword
-# a pre-made Results database could carry triggers that run as the service login: same owner rule as the other two
-Assert-DatabaseIsSafeToUse -ConnectionString $masterConnStr -Database "Results"
+# a pre-made Results database could carry triggers that run as the service login: same rule as the other two
+Assert-DatabaseIsSafeToUse -ConnectionString $masterConnStr -Database "Results" -AllowedLogins $knownLogins
 $resultsExists = [int](Invoke-SqlScalar -ConnectionString $masterConnStr -Sql "SELECT COUNT(*) FROM sys.databases WHERE name = N'Results'")
 if ($resultsExists -eq 0) {
-    Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "CREATE DATABASE [Results]; ALTER DATABASE [Results] SET RECOVERY SIMPLE;"
+    Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF DB_ID(N'Results') IS NULL CREATE DATABASE [Results]; ALTER DATABASE [Results] SET RECOVERY SIMPLE;"
+    Set-DatabaseOwnerToSa -ConnectionString $masterConnStr -Database "Results"
     Invoke-SqlNonQuery -ConnectionString $resultsConnStr -Sql "EXEC sp_addextendedproperty @name = N'SqlSchedulerResults', @value = N'1';"
     Write-Ok "Created database Results (simple recovery)"
 } else {
@@ -640,6 +868,7 @@ function Install-OrUpdateService {
     param([string] $Name, [string] $BinaryPath, [pscredential] $Credential)
 
     $existing = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    $dependsOn = @(Get-ServiceDependencies $Name)   # read before the delete
     if ($existing) {
         Write-Host "  Service '$Name' already exists - stopping to update it."
         Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
@@ -650,11 +879,13 @@ function Install-OrUpdateService {
         if (Get-Service -Name $Name -ErrorAction SilentlyContinue) { throw "Service '$Name' is still marked for deletion - close services.msc / any open handles and re-run." }
     }
 
-    New-Service -Name $Name -BinaryPathName "`"$BinaryPath`"" -StartupType Automatic `
-        -Credential $Credential -DisplayName $Name | Out-Null
+    $service = @{ Name = $Name; BinaryPathName = "`"$BinaryPath`""; StartupType = "Automatic"; Credential = $Credential; DisplayName = $Name }
+    if ($dependsOn.Count) { $service.DependsOn = $dependsOn }
+    New-Service @service | Out-Null
 
     # Restart on failure: 3 attempts, 60s apart, reset the failure count after a day of uptime.
     sc.exe failure $Name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+    sc.exe failureflag $Name 1 | Out-Null   # also when the service stops itself with an error, not only when it crashes
 
     Start-Service -Name $Name
     Write-Ok "$Name installed and started"
@@ -662,10 +893,92 @@ function Install-OrUpdateService {
 
 Write-Step "Registering Windows Services"
 Grant-ServiceLogonRight -Account $ServiceAccount
-Install-OrUpdateService -Name "SqlScheduler" -BinaryPath (Join-Path $servicePublishDir "SqlScheduler.Service.exe") -Credential $cred
-Install-OrUpdateService -Name "SqlScheduler.Web" -BinaryPath (Join-Path $webPublishDir "SqlScheduler.Web.exe") -Credential $cred
+if ($oldAccounts) {
+    if (-not (Test-Path $stateKey)) { New-Item -Path $stateKey | Out-Null }
+    New-ItemProperty -Path $stateKey -Name AccountsToRemove -PropertyType MultiString -Value ([string[]] $oldAccounts) -Force | Out-Null
+}
+$tickBefore = Invoke-SqlScalar -ConnectionString $schedulerConnStr -Sql "SELECT LastTickUtc FROM dbo.SchedulerHeartbeat WHERE Id = 1"
+if ($keepRegistration) {
+    if ($cred) {
+        # only the password, through CIM so it is never on a command line
+        foreach ($name in "SqlScheduler", "SqlScheduler.Web") {
+            $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
+            $changed = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{ StartName = $service.StartName; StartPassword = $cred.GetNetworkCredential().Password }
+            if ($changed.ReturnValue -ne 0) {
+                Start-StoppedServices
+                throw "Windows could not save the new password for $name (code $($changed.ReturnValue)). The service is still registered. Run setup again."
+            }
+        }
+        Write-Ok "Password of $ServiceAccount saved for both services"
+    }
+    foreach ($name in "SqlScheduler", "SqlScheduler.Web") {
+        # restart timings already set (for example shorter ones) are left as they are
+        $actions = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -ErrorAction SilentlyContinue).FailureActions
+        if (-not (Test-HasRestartActions $actions)) { sc.exe failure $name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null }
+        sc.exe failureflag $name 1 | Out-Null
+        Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+        try { Start-Service -Name $name -ErrorAction Stop }
+        catch { throw "$name did not start with its existing sign-in. If the password of $ServiceAccount has changed, run setup again and type the password. ($($_.Exception.Message))" }
+        Write-Ok "$name updated and started (its account is unchanged)"
+    }
+} else {
+    Install-OrUpdateService -Name "SqlScheduler" -BinaryPath (Join-Path $servicePublishDir "SqlScheduler.Service.exe") -Credential $cred
+    Install-OrUpdateService -Name "SqlScheduler.Web" -BinaryPath (Join-Path $webPublishDir "SqlScheduler.Web.exe") -Credential $cred
+}
+
+$webUrls = if ($owned.Urls) { $owned.Urls } else { $existingWeb.Urls }
+
+# "Started" only means Windows was told. Setup is done when the scheduler has ticked and the web page listens.
+Write-Step "Checking that the scheduler works"
+$firstUrl = ("$webUrls" -split ";")[0] -replace '://(\*|\+|0\.0\.0\.0|\[::\])', '://localhost'
+$address = $null
+$port = if ([Uri]::TryCreate($firstUrl, [UriKind]::Absolute, [ref] $address)) { $address.Port } else { $WebPort }
+$hostName = if ($address) { $address.DnsSafeHost } else { "localhost" }
+$deadline = (Get-Date).AddMinutes(6)   # the web page itself waits up to 5 minutes for the database
+while ($true) {
+    # a CHANGED heartbeat, not a clock comparison: the SQL Server's clock may differ from this computer's
+    $tick = Invoke-SqlScalar -ConnectionString $schedulerConnStr -Sql "SELECT LastTickUtc FROM dbo.SchedulerHeartbeat WHERE Id = 1"
+    $ticking = $tick -is [datetime] -and $tick -ne $tickBefore
+    $listening = $false
+    if ("$((Get-Service -Name SqlScheduler.Web).Status)" -eq "Running") {
+        $client = New-Object Net.Sockets.TcpClient
+        try { $client.Connect($hostName, $port); $listening = $true } catch { } finally { $client.Close() }
+    }
+    if ($ticking -and $listening) { break }
+    if ((Get-Date) -ge $deadline) {
+        throw "The services are registered but not working after 6 minutes (scheduler running: $ticking, web page listening on port ${port}: $listening). See the Application event log."
+    }
+    Start-Sleep -Seconds 5
+}
+Write-Ok "The scheduler is running and the web page is listening"
+
+# Only now, with the new account working, does the old one lose its rights: it must not keep the right to add jobs that run
+# as the new one, and a failed change must leave the old install usable.
+if ($oldAccounts -and -not $SqlUser) {
+    foreach ($old in $oldAccounts) {
+        $oldLit = $old.Replace("'", "''")
+        $removed = @()
+        foreach ($db in "SqlScheduler", "Results") {
+            # matched by SID, so another spelling of a name is found, and the new account itself is never removed
+            $done = Invoke-SqlScalar -ConnectionString (New-ConnStr $db $SqlUser $sqlAdminPassword) -Sql @"
+DECLARE @name sysname = (SELECT name FROM sys.database_principals WHERE sid = SUSER_SID(N'$oldLit') AND sid <> ISNULL(SUSER_SID(N'$sqlLoginLit'), 0x00));
+IF @name IS NOT NULL AND IS_ROLEMEMBER('db_owner', @name) = 1
+BEGIN
+    DECLARE @sql nvarchar(max) = N'ALTER ROLE db_owner DROP MEMBER ' + QUOTENAME(@name);
+    EXEC (@sql);
+    SELECT 1;
+END
+ELSE SELECT 0;
+"@
+            if ($done -eq 1) { $removed += $db }
+        }
+        if ($removed) { Write-Ok "$old (a previous service account) removed from db_owner on $($removed -join ', ')" }
+        else { Write-Host "  $old was not found as db_owner. Check the database users yourself." -ForegroundColor Yellow }
+    }
+    Remove-ItemProperty -Path $stateKey -Name AccountsToRemove -ErrorAction SilentlyContinue
+}
 
 Write-Step "Done"
-Write-Host "SqlScheduler.Web is listening on http://localhost:$WebPort" -ForegroundColor Green
+Write-Host "SqlScheduler.Web is listening on $webUrls" -ForegroundColor Green
 Write-Host "It asks for Windows sign-in. Allowed: $setupUser (unless an earlier Access list was kept), local administrators and members of '$adminGroup'." -ForegroundColor Green
 Write-Host "Grant '$ServiceAccount' whatever it needs on this box and on any target SQL Server instances: read/execute on script directories, access to Python venvs, and a login on every server a job/connection will target." -ForegroundColor Yellow

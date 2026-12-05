@@ -17,6 +17,7 @@ builder.Services.AddSingleton(new SchedulerDbOptions { ConnectionString = connec
 builder.Services.AddSingleton<ICredentialProtector, DpapiCredentialProtector>();
 builder.Services.AddSingleton<IJobRepository, SqlJobRepository>();
 builder.Services.AddSingleton<ISqlConnectionRepository, SqlConnectionRepository>();
+builder.Services.AddSingleton<RunAsAccountRepository>();   // T-SQL jobs on a connection that signs in with a saved Windows account
 builder.Services.AddSingleton<HeartbeatWriter>();
 
 var resultsOptions = ResultsDbOptions.FromSchedulerConnection(connectionString, builder.Configuration.GetConnectionString("ResultsDb"));
@@ -38,17 +39,16 @@ builder.Services.AddSingleton(smtpOptions);
 builder.Services.AddSingleton<IAlertMailSender, SmtpAlertMailSender>();
 builder.Services.AddSingleton<IJobFailureNotifier, MailJobFailureNotifier>();
 
-builder.Services.AddSingleton<IJobExecutor>(_ => new ProcessJobExecutor());
+builder.Services.AddSingleton<IJobExecutor>(sp => new ProcessJobExecutor(null,
+    sp.GetRequiredService<RunAsAccountRepository>(), sp.GetRequiredService<ICredentialProtector>()));
 builder.Services.AddSingleton<IJobExecutor, TsqlJobExecutor>();
 builder.Services.AddSingleton(sp => new JobDispatcher(sp.GetRequiredService<IJobRepository>(), sp.GetServices<IJobExecutor>(),
     sp.GetRequiredService<ILogger<JobDispatcher>>(), sp.GetService<IJobFailureNotifier>(),
     builder.Configuration.GetValue("Scheduler:MaxConcurrentJobs", 8)));
 
+builder.Services.AddHostedService<SqlScheduler.DatabaseStartup>();   // before the worker: hosted services start in this order
 builder.Services.AddHostedService<SchedulerWorker>();
 
 var host = builder.Build();
 if (smtpProblem is not null) host.Services.GetRequiredService<ILogger<SchedulerWorker>>().LogError("{Problem}", smtpProblem);
-await SqlConnectionRepository.EnsureSchemaAsync(host.Services.GetRequiredService<SchedulerDbOptions>());
-await host.Services.GetRequiredService<IResultSettingsRepository>().EnsureSchemaAsync();
-await host.Services.GetRequiredService<IJobOptionsRepository>().EnsureSchemaAsync();   // idempotent: an upgraded install gets dbo.JobResultSettings with no separate migration
 host.Run();

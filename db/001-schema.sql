@@ -39,6 +39,7 @@ CREATE TABLE dbo.ScheduledJobs
     WorkingDirectory    NVARCHAR(500)   NULL,
     InterpreterPath     NVARCHAR(500)   NULL,       -- required when JobType = Python, else NULL
     ConnectionId        INT             NULL REFERENCES dbo.SqlConnections(ConnectionId),
+    RunAsAccountId      INT             NULL,       -- saved Windows account a CMD/PowerShell/Python job runs as
 
     TimeoutSeconds      INT             NOT NULL DEFAULT 300,
     OverlapPolicy       TINYINT         NOT NULL DEFAULT 0,  -- 0 = Skip, 1 = Queue, 2 = RunAnyway

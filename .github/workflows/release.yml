@@ -12,7 +12,7 @@ on:
         description: Version, three numbers (no leading v)
         type: string
         required: true
-        default: 0.2.7
+        default: 0.2.15
 
 permissions:
   contents: read

@@ -18,10 +18,14 @@ public class EditModel : PageModel
     private readonly ICredentialProtector _protector;
 
     private readonly ResultsDbOptions _results;
+    private readonly RunAsAccountRepository _accounts;
+
+    public IReadOnlyList<RunAsAccount> Accounts { get; private set; } = [];
 
     public EditModel(IJobRepository jobs, ISqlConnectionRepository connections, IResultSettingsRepository resultSettings,
-        IJobOptionsRepository jobOptions, ICredentialProtector protector, ResultsDbOptions results)
+        IJobOptionsRepository jobOptions, ICredentialProtector protector, ResultsDbOptions results, RunAsAccountRepository accounts)
     {
+        _accounts = accounts;
         _results = results;
         _jobs = jobs;
         _connections = connections;
@@ -40,6 +44,7 @@ public class EditModel : PageModel
     public async Task OnGetAsync(int? jobId)
     {
         Connections = await _connections.ListAsync();
+        Accounts = await _accounts.ListAsync();
         if (jobId is int id)
         {
             var job = (await _jobs.ListAllAsync()).FirstOrDefault(j => j.JobId == id);
@@ -65,6 +70,13 @@ public class EditModel : PageModel
     public async Task<IActionResult> OnPostAsync()
     {
         Connections = await _connections.ListAsync();
+        Accounts = await _accounts.ListAsync();
+        if (Input.JobType != JobType.Tsql && Input.RunAsAccountId is not null)
+        {
+            await CheckRunAsPasswordAsync();
+            if (ProcessJobExecutor.RunAsLengthProblem(Input.ToModel()) is { } tooLong)
+                ModelState.AddModelError(nameof(Input.Command), tooLong);
+        }
 
         if (Input.JobType == JobType.Python && string.IsNullOrWhiteSpace(Input.InterpreterPath))
             ModelState.AddModelError(nameof(Input.InterpreterPath), "Every Python job requires its own venv interpreter path — no shared fallback.");
@@ -103,7 +115,9 @@ public class EditModel : PageModel
             var profile = await _connections.GetAsync(checkCid);
             if (profile is not null)
             {
-                var issues = await TsqlSyntaxCheck.CheckAsync(ConnectionStringResolver.Resolve(profile, _protector, "SqlScheduler: syntax check"), Input.Command, HttpContext.RequestAborted);
+                var opener = new ConnectionOpener(_protector, _accounts);
+                await using var checkOn = opener.Create(profile, "SqlScheduler: syntax check");
+                var issues = await TsqlSyntaxCheck.CheckAsync(checkOn, c => opener.OpenAsync(checkOn, profile, c), Input.Command, HttpContext.RequestAborted);
                 if (issues is { Count: > 0 })
                     foreach (var i in issues)
                         ModelState.AddModelError(nameof(Input.Command), "Syntax error — " + i.Message + " (tick \"Skip the syntax check\" below to save anyway)");
@@ -141,6 +155,14 @@ public class EditModel : PageModel
             ModelState.AddModelError(nameof(Input.ConnectionId), "That connection no longer exists — choose another.");
             return Page();
         }
+        catch (Exception ex) when (ex is RunAsAccountGoneException || ex is Microsoft.Data.SqlClient.SqlException { Number: 1205 })
+        {
+            // the account was replaced (new password, new id) or removed after its password was checked above: fail closed.
+            // 1205: SQL Server chose this save as the deadlock victim against an account Replace; nothing was saved.
+            Accounts = await _accounts.ListAsync();
+            ModelState.AddModelError("Input.RunAsAccountId", "That account was changed or removed just now. Choose it again and type its password.");
+            return Page();
+        }
         return RedirectToPage("/Jobs/Index");
     }
 
@@ -151,13 +173,53 @@ public class EditModel : PageModel
             return new JsonResult(new { ok = false, error = "Choose a connection first (test run is for T-SQL jobs)." });
         var profile = await _connections.GetAsync(cid);
         if (profile is null) return new JsonResult(new { ok = false, error = "That connection no longer exists." });
-        var r = await TsqlPreview.RunAsync(ConnectionStringResolver.Resolve(profile, _protector, "SqlScheduler: test run"), Input.Command,
+        var opener = new ConnectionOpener(_protector, _accounts);
+        await using var connection = opener.Create(profile, "SqlScheduler: test run");
+        var r = await TsqlPreview.RunAsync(connection, c => opener.OpenAsync(connection, profile, c), Input.Command,
             Input.ToOptions(0), rollback, maxRows: 20, timeoutSeconds: Math.Clamp(Input.TimeoutSeconds, 1, 600), HttpContext.RequestAborted);
         return new JsonResult(new
         {
-            ok = r.Ok, error = r.Error, messages = r.Messages, batches = r.BatchCount, rolledBack = r.RolledBack,
+            ok = r.Ok, error = r.Error is null ? null : ConnectionAdvice.Explain(profile.AuthMode, r.Error), messages = r.Messages, batches = r.BatchCount, rolledBack = r.RolledBack,
             sets = r.Sets.Select(x => new { columns = x.Columns, rows = x.Rows, truncated = x.Truncated, total = x.TotalRows })
         });
+    }
+
+    // INVARIANT: whoever decides what runs as a saved account must know that account's password. Asked on EVERY save of such a
+    // job, because changing the command is as powerful as choosing the account.
+    private async Task CheckRunAsPasswordAsync()
+    {
+        const string field = "Input.RunAsPassword";
+        if (Input.RunAsAccountId is not int id || await _accounts.GetAsync(id) is not { } account)
+        {
+            ModelState.AddModelError("Input.RunAsAccountId", "Choose the account again, or run as the scheduler's own account.");
+            return;
+        }
+        if (string.IsNullOrEmpty(Input.RunAsPassword))
+        {
+            ModelState.AddModelError(field, "Type that account's password.");
+            return;
+        }
+        string userName, password;
+        try
+        {
+            userName = _protector.Unprotect(account.EncryptedUserName);
+            password = _protector.Unprotect(account.EncryptedPassword);
+        }
+        catch (Exception)
+        {
+            ModelState.AddModelError("Input.RunAsAccountId", "That account cannot be read. Save it again under Settings: Accounts.");
+            return;
+        }
+        var key = AccountNames.GuessKey(userName);
+        if (!await _accounts.TryReserveAttemptAsync(key))
+            ModelState.AddModelError(field, "Too many wrong tries for this account. Wait 30 minutes.");
+        else if (!AccountNames.PasswordMatches(Input.RunAsPassword, password))
+        {
+            await _accounts.MarkRefusedAsync(key);   // the try stays counted
+            ModelState.AddModelError(field, "That is not the saved password for this account.");
+        }
+        else
+            await _accounts.ReleaseAttemptAsync(key);
     }
 
     private static DateTime? NextRunCalculatorSafe(ScheduledJob job)
@@ -186,6 +248,8 @@ public class EditModel : PageModel
         public string? WorkingDirectory { get; set; }
         public string? InterpreterPath { get; set; }
         public int? ConnectionId { get; set; }
+        public int? RunAsAccountId { get; set; }
+        public string? RunAsPassword { get; set; }
 
         [Range(1, 86400)]
         public int TimeoutSeconds { get; set; } = 300;
@@ -233,6 +297,7 @@ public class EditModel : PageModel
             WorkingDirectory = j.WorkingDirectory,
             InterpreterPath = j.InterpreterPath,
             ConnectionId = j.ConnectionId,
+            RunAsAccountId = j.RunAsAccountId,
             TimeoutSeconds = j.TimeoutSeconds,
             OverlapPolicy = j.OverlapPolicy
         };
@@ -250,6 +315,7 @@ public class EditModel : PageModel
             WorkingDirectory = WorkingDirectory,
             InterpreterPath = JobType == JobType.Python ? InterpreterPath : null,
             ConnectionId = JobType == JobType.Tsql ? ConnectionId : null,
+            RunAsAccountId = JobType == JobType.Tsql ? null : RunAsAccountId,
             TimeoutSeconds = TimeoutSeconds,
             OverlapPolicy = OverlapPolicy
         };

@@ -74,7 +74,13 @@ Name: "installsql"; Description: "Install SQL Server 2022 Express first (this ma
 #endif
 
 [Icons]
-Name: "{autoprograms}\SqlScheduler (web UI)"; Filename: "http://localhost:5299"
+; Real shortcuts, not .url files: Windows Search does not list those. The program has no window of its own, so without a
+; desktop icon people think nothing was installed.
+Name: "{autoprograms}\SQL Scheduler"; Filename: "{win}\explorer.exe"; Parameters: "{code:WebUrl}"; IconFilename: "{app}\Web\SqlScheduler.Web.exe"
+Name: "{autodesktop}\SQL Scheduler"; Filename: "{win}\explorer.exe"; Parameters: "{code:WebUrl}"; IconFilename: "{app}\Web\SqlScheduler.Web.exe"
+
+[InstallDelete]
+Type: files; Name: "{autoprograms}\SqlScheduler (web UI).url"
 
 [UninstallRun]
 Filename: "{sys}\sc.exe"; Parameters: "stop SqlScheduler.Web"; Flags: runhidden; RunOnceId: "StopWeb"
@@ -104,6 +110,14 @@ procedure ExitProcess(uExitCode: Cardinal); external 'ExitProcess@kernel32.dll s
 function SetEnvironmentVariableW(lpName, lpValue: String): Boolean;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
+function LogonUser(User, Domain, Password: String; LogonType, Provider: Cardinal; var Token: THandle): BOOL;
+  external 'LogonUserW@advapi32.dll stdcall';
+// name@domain needs a null domain, which a String parameter cannot pass
+function LogonUserNoDomain(User: String; Domain: Cardinal; Password: String; LogonType, Provider: Cardinal; var Token: THandle): BOOL;
+  external 'LogonUserW@advapi32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
 function PsExe(): String;
 begin
   Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
@@ -129,6 +143,64 @@ begin
   Result := Exec(ExpandConstant('{sys}\net.exe'), 'user "' + Name + '"', '', SW_HIDE, ewWaitUntilTerminated, RC) and (RC <> 0);
 end;
 
+// ".\name" and "THISPC\name" are one account
+function ComparableAccount(Name: String): String;
+begin
+  Result := Trim(Name);
+  if Copy(Result, 1, 2) = '.\' then Result := GetComputerNameString + '\' + Copy(Result, 3, Length(Result));
+end;
+
+// the account a service is registered with, or ''
+function RegisteredAccount(Service: String): String;
+begin
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + Service, 'ObjectName', Result) then Result := '';
+end;
+
+// the program a service is registered to start, or ''. Trimmed, then quotes removed, as Install-SqlSchedulerStack.ps1 does.
+function RegisteredPath(Service: String): String;
+begin
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\' + Service, 'ImagePath', Result) then Result := '';
+  Result := Trim(Result);
+  while (Length(Result) > 0) and (Result[1] = '"') do Delete(Result, 1, 1);
+  while (Length(Result) > 0) and (Result[Length(Result)] = '"') do Delete(Result, Length(Result), 1);
+end;
+
+// True when both services already run as this account AND start the programs this install puts in {app}: then no password
+// is needed, the registration is kept. The install script makes the same two checks; when they disagree it needs a password
+// it does not have. Only call this once the folder is chosen ({app} is set).
+function KeepsCurrentAccount(Name: String): Boolean;
+begin
+  Result := (RegisteredAccount('SqlScheduler') <> '') and
+            (CompareText(ComparableAccount(RegisteredAccount('SqlScheduler')), ComparableAccount(Name)) = 0) and
+            (CompareText(ComparableAccount(RegisteredAccount('SqlScheduler.Web')), ComparableAccount(Name)) = 0) and
+            (CompareText(RegisteredPath('SqlScheduler'), ExpandConstant('{app}\Service\SqlScheduler.Service.exe')) = 0) and
+            (CompareText(RegisteredPath('SqlScheduler.Web'), ExpandConstant('{app}\Web\SqlScheduler.Web.exe')) = 0);
+end;
+
+// A refusal when Windows does not accept this password, or ''. The same check Install-SqlSchedulerStack.ps1 makes, made here
+// too because this setup stops the services and replaces the files before that script runs.
+function PasswordProblem(Account, Password: String): String;
+var
+  S: String;
+  P, Code: Integer;
+  Token: THandle;
+  Ok: Boolean;
+begin
+  Result := '';
+  S := Trim(Account);
+  P := Pos('\', S);
+  // a network sign-in (3): needs no "Log on as a service" right
+  if P > 0 then Ok := LogonUser(Copy(S, P + 1, Length(S)), Copy(S, 1, P - 1), Password, 3, 0, Token)
+  else if Pos('@', S) > 0 then Ok := LogonUserNoDomain(S, 0, Password, 3, 0, Token)
+  else Ok := LogonUser(S, '.', Password, 3, 0, Token);
+  Code := DLLGetLastError();
+  if Ok then CloseHandle(Token)
+  // 1385 (this sign-in type is not allowed for the account) is only said once the password was found right
+  else if Code <> 1385 then
+    Result := 'Windows did not accept the password for ' + S + ': ' + SysErrorMessage(Code) + #13#10 + #13#10 +
+              'Click Back and check the password. Nothing has been changed.';
+end;
+
 procedure InitializeWizard();
 begin
 
@@ -143,7 +215,14 @@ begin
   // Silent installs (/VERYSILENT) skip this page, so every field can also come from the command line:
   //   /SvcAccount=".\svc_sqlsched" /SqlInstance=".\SQLEXPRESS" /WebPort=5299 /CreateAccount=1 /TASKS=installsql
   // and the password from the SQLSCHED_SVC_PASSWORD environment variable (never a command-line switch).
-  AcctPage.Values[0] := ExpandConstant('{param:SvcAccount|.\svc_sqlsched}');
+  if RegisteredAccount('SqlScheduler') <> '' then
+  begin
+    // an upgrade: show the account in use (CurPageChanged says whether the password can stay empty)
+    AcctPage.Values[0] := ExpandConstant('{param:SvcAccount|}');
+    if AcctPage.Values[0] = '' then AcctPage.Values[0] := RegisteredAccount('SqlScheduler');
+  end
+  else
+    AcctPage.Values[0] := ExpandConstant('{param:SvcAccount|.\svc_sqlsched}');
   AcctPage.Values[1] := GetEnv('SQLSCHED_SVC_PASSWORD');
   AcctPage.Values[2] := ExpandConstant('{param:SqlInstance|.\SQLEXPRESS}');
   AcctPage.Values[3] := ExpandConstant('{param:WebPort|5299}');
@@ -166,10 +245,21 @@ begin
   CreateAcctBox.Checked := ExpandConstant('{param:CreateAccount|0}') = '1';
 end;
 
+// The password may stay empty only on an upgrade that keeps the account and the program folder; otherwise it is asked for
+// as on a first install.
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = AcctPage.ID then
+    if (RegisteredAccount('SqlScheduler') <> '') and KeepsCurrentAccount(RegisteredAccount('SqlScheduler')) then
+      AcctPage.PromptLabels[1].Caption := 'Password. Leave this empty to keep the current account:'
+    else
+      AcctPage.PromptLabels[1].Caption := 'Password:';
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   P: Integer;
-  Local: String;
+  Local, Running: String;
 begin
   Result := True;
   // silent installs reach this too, but nobody can answer a message box (a refusal would park setup on a hidden page)
@@ -178,7 +268,8 @@ begin
   if CurPageID = AcctPage.ID then
   begin
     if Trim(AcctPage.Values[0]) = '' then begin MsgBox('Enter the service account.', mbError, MB_OK); Result := False; Exit; end;
-    if AcctPage.Values[1] = '' then begin MsgBox('Enter the account password.', mbError, MB_OK); Result := False; Exit; end;
+    if (AcctPage.Values[1] = '') and not KeepsCurrentAccount(AcctPage.Values[0]) then
+      begin MsgBox('Enter the account password.', mbError, MB_OK); Result := False; Exit; end;
     if Trim(AcctPage.Values[2]) = '' then begin MsgBox('Enter the SQL Server instance.', mbError, MB_OK); Result := False; Exit; end;
     P := StrToIntDef(Trim(AcctPage.Values[3]), 0);
     if (P < 1) or (P > 65535) then begin MsgBox('The web port must be a number from 1 to 65535.', mbError, MB_OK); Result := False; Exit; end;
@@ -195,6 +286,14 @@ begin
         CreateAcctBox.Checked := True;
       end;
     end;
+    // changing the account makes every saved password unreadable (they are encrypted for the old one): say so first
+    if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\SqlScheduler', 'ObjectName', Running) then
+      if CompareText(ComparableAccount(Running), ComparableAccount(AcctPage.Values[0])) <> 0 then
+        if MsgBox('SqlScheduler now runs as ' + Running + '.' + #13#10 + #13#10 +
+                  'If you change the account, saved SQL and Windows passwords cannot be read any more. ' +
+                  'You will have to type them again in the web page.' + #13#10 + #13#10 + 'Change the account?',
+                  mbConfirmation, MB_YESNO) <> IDYES then
+        begin Result := False; Exit; end;
   end;
   if CurPageID = SqlPage.ID then
     if (Trim(SqlPage.Values[0]) <> '') and (SqlPage.Values[1] = '') then
@@ -288,13 +387,54 @@ begin
     Result := 'Could not restrict the permissions on ' + App + '. Nothing was installed.';
 end;
 
+// A SQL Server setup or update (Windows Update installs them on its own) restarts SQL Server part way through.
+// If Windows cannot say whether one is running, carry on: the install script checks too.
+function SqlUpdateRunning(): Boolean;
+var
+  Locator, Services, Found: Variant;
+begin
+  Result := False;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Services := Locator.ConnectServer('.', 'root\CIMV2');
+    Found := Services.ExecQuery('SELECT Name FROM Win32_Process WHERE Name = ''ScenarioEngine.exe'' OR Name LIKE ''SQLServer20%-KB%''');
+    Result := Found.Count > 0;
+  except
+    Result := False;
+  end;
+end;
+
 // Stops the two services before their files are replaced; an upgrade over a running service would otherwise leave
 // locked files behind. Harmless (non-zero exit) when they are not installed yet.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   RC: Integer;
+  Local: String;
 begin
 #ifndef TestNoServices
+  // shown on the page, before anything is changed; a silent install is not refused, its install script waits instead
+  if (not WizardSilent) and SqlUpdateRunning() then
+  begin
+    Result := 'A SQL Server update or setup is running on this computer (often Windows Update).' + #13#10 + #13#10 +
+              'Wait until it finishes, then click Back and Install again. Nothing has been changed.';
+    Exit;
+  end;
+  // A silent install skips the wizard's check. Without a password the services cannot be registered again, so stop here,
+  // before they are stopped and the files replaced, instead of failing later with the services down.
+  if (AcctPage.Values[1] = '') and not KeepsCurrentAccount(Trim(AcctPage.Values[0])) then
+  begin
+    Result := 'The service account password is missing. The services must be registered again (new install, other account, ' +
+              'or other program folder), and that needs the password.' + #13#10 + #13#10 +
+              'For a silent install, set SQLSCHED_SVC_PASSWORD. Nothing has been changed.';
+    Exit;
+  end;
+  // a typed password is checked before anything is stopped; a local account about to be created has none to check yet
+  Local := LocalAccountName(AcctPage.Values[0]);
+  if (AcctPage.Values[1] <> '') and not (CreateAcctBox.Checked and (Local <> '') and LocalAccountMissing(Local)) then
+  begin
+    Result := PasswordProblem(AcctPage.Values[0], AcctPage.Values[1]);
+    if Result <> '' then Exit;
+  end;
   Result := ProtectInstallFolder(ExpandConstant('{app}'));
   if Result <> '' then Exit;
 #endif
@@ -303,6 +443,38 @@ begin
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop SqlScheduler', '', SW_HIDE, ewWaitUntilTerminated, RC);
   Sleep(3000);
   Result := '';
+end;
+
+// on an upgrade the existing web address is kept unless a port was given (/WebPort) or typed over the default
+function KeepsWebAddress(): Boolean;
+begin
+  Result := IsUpgrade and (ExpandConstant('{param:WebPort|}') = '') and (Trim(AcctPage.Values[3]) = '5299');
+end;
+
+// The Start Menu link: the port chosen, or on an upgrade the first address in the kept web config (read at ssInstall).
+function WebUrl(Param: String): String;
+var
+  S: String;
+  P: Integer;
+begin
+  Result := 'http://localhost:' + Trim(AcctPage.Values[3]);
+  if not (KeepsWebAddress() and HadWebConfig) then Exit;
+  S := String(WebConfig);
+  P := Pos('"Urls"', S);
+  if P = 0 then Exit;
+  S := Copy(S, P + 6, 400);
+  P := Pos('"', S);
+  if P = 0 then Exit;
+  S := Copy(S, P + 1, 400);
+  P := Pos('"', S);
+  if P < 2 then Exit;
+  S := Copy(S, 1, P - 1);
+  P := Pos(';', S);
+  if P > 0 then S := Copy(S, 1, P - 1);
+  StringChangeEx(S, '//*:', '//localhost:', True);
+  StringChangeEx(S, '//+:', '//localhost:', True);
+  StringChangeEx(S, '//0.0.0.0:', '//localhost:', True);
+  if Pos('http', Lowercase(S)) = 1 then Result := S;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -349,7 +521,7 @@ begin
             ' -PublishedOnly -ServiceAccount "' + Trim(AcctPage.Values[0]) + '"' +
             ' -SqlInstance "' + Trim(AcctPage.Values[2]) + '"';
     // on an upgrade the existing web address is kept unless a port was given (/WebPort) or typed over the default
-    if (not IsUpgrade) or (ExpandConstant('{param:WebPort|}') <> '') or (Trim(AcctPage.Values[3]) <> '5299') then
+    if not KeepsWebAddress() then
       Args := Args + ' -WebPort ' + Trim(AcctPage.Values[3]);
     if ExpandConstant('{param:AdoptExistingDatabase|0}') = '1' then Args := Args + ' -AdoptExistingDatabase';
     if Trim(SqlPage.Values[0]) <> '' then Args := Args + ' -SqlUser "' + Trim(SqlPage.Values[0]) + '"';

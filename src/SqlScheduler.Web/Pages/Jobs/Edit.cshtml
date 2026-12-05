@@ -165,6 +165,28 @@
             </div>
 
             <div class="field" data-jobtype="PowerShell,Python,Cmd">
+                <label>Run as</label>
+                <select asp-for="Input.RunAsAccountId">
+                    <option value="">Scheduler's own account</option>
+                    @foreach (var a in Model.Accounts)
+                    {
+                        <option value="@a.AccountId">@a.Label</option>
+                    }
+                    @if (Model.Input.RunAsAccountId is int gone && Model.Accounts.All(a => a.AccountId != gone))
+                    {
+                        <option value="@gone">The account was replaced: choose again</option>
+                    }
+                </select>
+                <span asp-validation-for="Input.RunAsAccountId" style="color:var(--critical); font-size:12px;"></span>
+            </div>
+            <div class="field" data-jobtype="PowerShell,Python,Cmd">
+                <label>That account's password <span class="hint">only for an account: asked every time you save</span></label>
+                <input type="password" name="Input.RunAsPassword" autocomplete="off" />
+                <span asp-validation-for="Input.RunAsPassword" style="color:var(--critical); font-size:12px;"></span>
+                <div class="info-note">Treat every saved account as usable by anyone who can edit jobs, even without its password. Save only accounts you would trust all of them with.</div>
+            </div>
+
+            <div class="field" data-jobtype="PowerShell,Python,Cmd">
                 <label>Arguments <span class="hint">optional</span></label>
                 <input type="text" asp-for="Input.Arguments" placeholder="--flag value" />
             </div>

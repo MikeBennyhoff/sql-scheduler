@@ -30,6 +30,9 @@ public sealed class SqlJobOptionsRepository : IJobOptionsRepository
         await conn.ExecuteAsync(new CommandDefinition("""
             IF OBJECT_ID(N'dbo.DeletedJobs') IS NULL
                 CREATE TABLE dbo.DeletedJobs (JobId INT NOT NULL, JobName NVARCHAR(200) NOT NULL, DeletedUtc DATETIME2(3) NOT NULL);
+            -- earlier names of renamed jobs: saved results carry the name of the job's last run
+            IF OBJECT_ID(N'dbo.JobPastNames') IS NULL
+                CREATE TABLE dbo.JobPastNames (JobId INT NOT NULL, JobName NVARCHAR(200) NOT NULL);
             """, cancellationToken: ct));
     }
 

@@ -14,7 +14,7 @@ public class JobDispatcherTests
         public List<ScheduledJob> Jobs = new();
         public Dictionary<long, JobStatus> History = new();
         public int ReleaseCount;
-        public DateTime? LastNext;
+        public DateTime? LastNext, LastEnd;
         public bool FailCompleteHistory;
 
         public Task<IReadOnlyList<ScheduledJob>> GetDueJobsAsync(DateTime nowUtc, CancellationToken ct = default) =>
@@ -45,7 +45,7 @@ public class JobDispatcherTests
             ct.ThrowIfCancellationRequested();
             var j = Jobs.Single(x => x.JobId == jobId);
             j.IsRunning = false; j.NextRunTime = nextRunUtc; j.LastStatus = status;
-            ReleaseCount++; LastNext = nextRunUtc;
+            ReleaseCount++; LastNext = nextRunUtc; LastEnd = endUtc;
             return Task.CompletedTask;
         }
 
@@ -102,6 +102,30 @@ public class JobDispatcherTests
         var r = new FakeRepo { Jobs = { job } };
         var e = new FakeExecutor();
         return (new JobDispatcher(r, new[] { (IJobExecutor)e }, NullLogger<JobDispatcher>.Instance), r, e);
+    }
+
+    [Theory]
+    [InlineData(JobStatus.Success, true)]
+    [InlineData(JobStatus.Failed, true)]
+    [InlineData(JobStatus.TimedOut, false)]
+    public async Task Queue_runs_again_at_once_only_after_a_run_that_ended_normally(JobStatus status, bool queued)
+    {
+        var (d, r, e) = Make(Job("1", op: OverlapPolicy.Queue));
+        e.Run = async (_, _) => { await Task.Delay(1200); return new JobExecutionResult(status, null, null, null); };   // longer than the 1s interval
+        await d.RunDueJobsAsync(DateTime.UtcNow);
+        await d.WaitForRunningJobsAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(queued ? r.LastEnd!.Value : r.LastEnd!.Value.AddSeconds(1), r.LastNext!.Value);
+    }
+
+    [Fact]
+    public async Task Queue_does_not_run_again_at_once_after_a_cancelled_run()
+    {
+        var (d, r, e) = Make(Job("1", op: OverlapPolicy.Queue));
+        using var stop = new CancellationTokenSource();
+        e.Run = async (_, _) => { await Task.Delay(1200); stop.Cancel(); return new JobExecutionResult(JobStatus.Failed, null, null, "Interrupted"); };
+        await d.RunDueJobsAsync(DateTime.UtcNow, stop.Token);
+        await d.WaitForRunningJobsAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(r.LastEnd!.Value.AddSeconds(1), r.LastNext!.Value);
     }
 
     [Fact]

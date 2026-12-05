@@ -27,6 +27,7 @@ public sealed class JobDispatcher
     public int MaxConcurrentJobs { get; }
     private readonly ConcurrentDictionary<int, int> _running = new();   // copies running per job
     private int _runningTotal;
+    private readonly ConcurrentDictionary<int, DateTime> _saidStillRunning = new();   // job -> start of the run already logged as "still running"
 
     public JobDispatcher(IJobRepository jobs, IEnumerable<IJobExecutor> executors, ILogger<JobDispatcher> logger, IJobFailureNotifier? notifier = null, int maxConcurrentJobs = 8)
     {
@@ -55,7 +56,8 @@ public sealed class JobDispatcher
         {
             if (job.IsRunning && job.OverlapPolicy == OverlapPolicy.Skip)
             {
-                _logger.LogInformation("Skipping job {JobName} (id {JobId}) — still running, overlap policy is Skip.", job.Name, job.JobId);
+                if (ShouldSayStillRunning(job))   // due on every tick while it runs: once per run is enough
+                    _logger.LogInformation("Skipping job {JobName} (id {JobId}) — still running, overlap policy is Skip.", job.Name, job.JobId);
                 continue;
             }
 
@@ -67,8 +69,11 @@ public sealed class JobDispatcher
 
             if (!await _jobs.TryClaimAsync(job.JobId, nowUtc, job.OverlapPolicy == OverlapPolicy.RunAnyway, ct))
             {
-                // Queue: left due, so it starts on the first tick after the running copy finishes.
-                _logger.LogInformation("Job {JobName} (id {JobId}) is already running (or was claimed this tick) — not started.", job.Name, job.JobId);
+                // Queue: nothing to do here. When the running copy ends normally, NextRunCalculator.NextAfterRun sets the next run to
+                // that moment if a run came due meanwhile. The job stays due every tick until then, so say it once per run.
+                if (ShouldSayStillRunning(job))
+                    _logger.LogInformation("Job {JobName} (id {JobId}) is already running (or was claimed this tick) — not started{Queued}.",
+                        job.Name, job.JobId, job.OverlapPolicy == OverlapPolicy.Queue ? "; it runs again as soon as this run ends, unless it times out" : "");
                 continue;
             }
 
@@ -86,6 +91,15 @@ public sealed class JobDispatcher
             _inFlight[task] = 0;
             _ = task.ContinueWith(t => _inFlight.TryRemove(t, out _), TaskScheduler.Default);
         }
+    }
+
+    /// <summary>True the first time a job is seen still running for this run (keyed on its start time); false on later ticks.</summary>
+    private bool ShouldSayStillRunning(ScheduledJob job)
+    {
+        var start = job.LastRunStart ?? DateTime.MinValue;
+        if (_saidStillRunning.TryGetValue(job.JobId, out var said) && said == start) return false;
+        _saidStillRunning[job.JobId] = start;
+        return true;
     }
 
     private async Task RunCountedAsync(ScheduledJob job, CancellationToken ct)
@@ -147,10 +161,13 @@ public sealed class JobDispatcher
             catch (Exception ex) { _logger.LogWarning(ex, "Could not send the failure alert for job {JobName} (id {JobId}).", job.Name, job.JobId); }
         }
 
+        // success or a plain failure; not a time-out, and not a run cut off because the service is stopping
+        var endedNormally = result.Status is JobStatus.Success or JobStatus.Failed && !ct.IsCancellationRequested;
+
         DateTime nextRunUtc;
         try
         {
-            nextRunUtc = NextRunCalculator.ComputeNext(job, endUtc);
+            nextRunUtc = NextRunCalculator.NextAfterRun(job, startUtc, endUtc, endedNormally);   // Queue: a run that came due meanwhile starts now
         }
         catch (Exception ex)
         {

@@ -20,6 +20,20 @@ public static class NextRunCalculator
         };
     }
 
+    /// <summary>
+    /// The next run after a run that started at <paramref name="startUtc"/> and ended at <paramref name="endUtc"/>.
+    /// OverlapPolicy.Queue: when another run came due while this one was running (the schedule's next time after the start
+    /// is at or before the end), it starts at once, at <paramref name="endUtc"/>. At most ONE is queued, however many came due:
+    /// the run after that is computed from its own end again. Every other policy: the schedule's next time after the end.
+    /// Nothing is queued after a run that did not end normally (<paramref name="endedNormally"/> false: timed out or cancelled),
+    /// or a job that always times out would run back to back for ever.
+    /// </summary>
+    public static DateTime NextAfterRun(ScheduledJob job, DateTime startUtc, DateTime endUtc, bool endedNormally = true)
+    {
+        if (endedNormally && job.OverlapPolicy == OverlapPolicy.Queue && ComputeNext(job, startUtc) <= endUtc) return endUtc;
+        return ComputeNext(job, endUtc);
+    }
+
     private static DateTime ComputeCron(string scheduleExpr, DateTime nowUtc)
     {
         var cron = CronExpression.Parse(scheduleExpr);

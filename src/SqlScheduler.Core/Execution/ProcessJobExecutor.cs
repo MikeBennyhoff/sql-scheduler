@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.Security.Principal;
 using System.Text;
+using SqlScheduler.Core.Data;
 using SqlScheduler.Core.Models;
+using SqlScheduler.Core.Security;
 
 namespace SqlScheduler.Core.Execution;
 
@@ -13,8 +16,17 @@ public sealed class ProcessJobExecutor : IJobExecutor
 {
     private readonly Func<ScheduledJob, string?> _trust;
 
+    private readonly RunAsAccountRepository? _accounts;
+    private readonly ICredentialProtector? _protector;
+
     /// <param name="trust">Why this job's files may not be run, or null. Defaults to the file permission check; tests that run from shared folders replace it.</param>
-    public ProcessJobExecutor(Func<ScheduledJob, string?>? trust = null) => _trust = trust ?? TrustProblem;
+    /// <param name="accounts">Saved Windows accounts, for jobs that run as one.</param>
+    public ProcessJobExecutor(Func<ScheduledJob, string?>? trust = null, RunAsAccountRepository? accounts = null, ICredentialProtector? protector = null)
+    {
+        _trust = trust ?? TrustProblem;
+        _accounts = accounts;
+        _protector = protector;
+    }
 
     /// <summary>Only administrators and the service account may be able to change what the job runs. A cmd command line is not parsed; its working folder is checked.</summary>
     public static string? TrustProblem(ScheduledJob job)
@@ -85,7 +97,14 @@ public sealed class ProcessJobExecutor : IJobExecutor
             CreateNoWindow = true
         };
 
-        if (job.JobType == JobType.Python)
+        // WHY: touching psi.Environment copies the SERVICE's whole environment (its TEMP, profile folders and anything held in
+        // variables) into the child. Untouched, Windows gives a run-as process the account's own. So run-as Python gets the
+        // same three settings as command-line options instead.
+        if (job.JobType == JobType.Python && job.RunAsAccountId is not null)
+        {
+            psi.Arguments = "-X utf8 -u " + psi.Arguments;
+        }
+        else if (job.JobType == JobType.Python)
         {
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
             psi.Environment["PYTHONUTF8"] = "1";
@@ -96,14 +115,47 @@ public sealed class ProcessJobExecutor : IJobExecutor
         var stderr = new OutputCapture();
 
         using var process = new Process { StartInfo = psi };
+        using var group = OperatingSystem.IsWindows() ? new ProcessGroup() : null;
+
+        // INVARIANT: a job with a Run as account either runs as that account or fails. It never runs as the service instead.
+        if (job.RunAsAccountId is not null && RunAsLengthProblem(job) is { } tooLong)
+            return new JobExecutionResult(JobStatus.Failed, null, null, tooLong);
+        if (job.RunAsAccountId is int accountId)
+        {
+            if (!OperatingSystem.IsWindows() || _accounts is null || _protector is null)
+                return new JobExecutionResult(JobStatus.Failed, null, null, "This job runs as a saved Windows account, which this scheduler cannot do here.");
+            try
+            {
+                using var signedIn = await RunAsSignIn.SignInAsync(accountId, _accounts, _protector, ct);
+                using (var identity = new WindowsIdentity(signedIn.Token.DangerousGetHandle()))
+                    ServiceDesktopAccess.Allow(identity.User!);
+                psi.UserName = signedIn.User;
+                psi.Domain = signedIn.Domain ?? "";
+                psi.PasswordInClearText = signedIn.Password;
+                psi.LoadUserProfile = false;
+                // the service's own folder is closed to other accounts
+                if (psi.WorkingDirectory == Environment.CurrentDirectory) psi.WorkingDirectory = Environment.SystemDirectory;
+                stdout.Append($"Ran as {signedIn.UserName}\n");
+            }
+            catch (Exception ex)
+            {
+                return new JobExecutionResult(JobStatus.Failed, null, null, ex.Message);
+            }
+        }
 
         try
         {
             process.Start();
+            if (job.RunAsAccountId is not null && OperatingSystem.IsWindows() && !group!.Add(process))
+                stdout.Append("WARNING: programs this job starts cannot be stopped with it if it times out.\n");
         }
         catch (Exception ex)
         {
             return new JobExecutionResult(JobStatus.Failed, null, null, $"Failed to start process '{exe}': {ex.Message}");
+        }
+        finally
+        {
+            if (job.RunAsAccountId is not null && OperatingSystem.IsWindows()) psi.PasswordInClearText = null;
         }
 
         // read in fixed-size blocks: a line-based reader holds a whole line in memory, however long it is
@@ -119,6 +171,7 @@ public sealed class ProcessJobExecutor : IJobExecutor
         }
         catch (OperationCanceledException)
         {
+            if (job.RunAsAccountId is not null && OperatingSystem.IsWindows()) group!.Kill();
             TryKillTree(process);
             await WaitBrieflyAsync(process, reading);   // let the redirected streams drain so the partial output is complete
             if (ct.IsCancellationRequested)
@@ -195,6 +248,17 @@ public sealed class ProcessJobExecutor : IJobExecutor
     {
         try { process.Kill(entireProcessTree: true); }
         catch { /* best-effort — process may have already exited */ }
+    }
+
+    /// <summary>Windows allows only 1,024 characters when it starts a program as another user.</summary>
+    public static string? RunAsLengthProblem(ScheduledJob job)
+    {
+        string exe, args;
+        try { (exe, args) = ResolveLaunch(job); }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException) { return null; }
+        var length = exe.Length + args.Length + 12;
+        return length <= 1024 ? null
+            : $"A job that runs as an account can be at most 1,024 characters in all (this one is {length}). Put the commands in a script file and run that.";
     }
 
     private static (string Exe, string Args) ResolveLaunch(ScheduledJob job)

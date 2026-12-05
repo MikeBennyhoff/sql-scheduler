@@ -3,7 +3,9 @@ namespace SqlScheduler.Core.Models;
 public enum SqlAuthMode
 {
     WindowsIntegrated,
-    SqlLogin
+    SqlLogin,
+    /// <summary>A Windows account stored under Settings: Accounts.</summary>
+    WindowsAccount
 }
 
 /// <summary>One row in dbo.SqlConnections — a target SQL Server instance a Tsql job can run against.</summary>
@@ -14,6 +16,9 @@ public sealed class SqlConnectionProfile
     public required string ServerInstance { get; set; }
     public required string Database { get; set; }
     public SqlAuthMode AuthMode { get; set; } = SqlAuthMode.WindowsIntegrated;
+
+    /// <summary>WindowsAccount only.</summary>
+    public int? RunAsAccountId { get; set; }
 
     /// <summary>SqlLogin only.</summary>
     public string? UserName { get; set; }
