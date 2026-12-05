@@ -126,7 +126,7 @@ jobs:
         run: |
           $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
           $text = @(
-            '## SqlScheduler ' + $env:VERSION,
+            "## SqlScheduler $env:VERSION",
             '',
             '**Signed** by Bennyhoff Products And Services LLC: the setup program, the SqlScheduler programs and the install scripts.',
             '',
