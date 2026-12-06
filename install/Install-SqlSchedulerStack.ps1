@@ -718,9 +718,22 @@ if (-not $SqlUser) {
     $sqlLoginEsc = $sqlLoginName.Replace("]", "]]")
     $sqlLoginLit = $sqlLoginName.Replace("'", "''")
     Write-Step "Granting SQL access to $sqlLoginName"
+    # A Windows account that was deleted and made again with the same name has a NEW sid. A SQL login left from the old one
+    # still carries the old sid, so the account could never sign in. Drop it so it is made again below; the database users
+    # it leaves behind are re-attached to the new login in the loop.
+    $accountSidHex = $null
+    try {
+        $sidBytes = New-Object byte[] 68
+        ([System.Security.Principal.NTAccount]$sqlLoginName).Translate([System.Security.Principal.SecurityIdentifier]).GetBinaryForm($sidBytes, 0)
+        $sidLen = 8 + 4 * $sidBytes[1]
+        $accountSidHex = "0x" + (($sidBytes[0..($sidLen - 1)] | ForEach-Object { $_.ToString("X2") }) -join "")
+    } catch { Write-Host "  (could not read the account's SID; skipping the stale-login check: $($_.Exception.Message))" }
+    if ($accountSidHex) {
+        Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF SUSER_ID(N'$sqlLoginLit') IS NOT NULL AND SUSER_SID(N'$sqlLoginLit') <> $accountSidHex DROP LOGIN [$sqlLoginEsc]"
+    }
     Invoke-SqlNonQuery -ConnectionString $masterConnStr -Sql "IF SUSER_ID(N'$sqlLoginLit') IS NULL CREATE LOGIN [$sqlLoginEsc] FROM WINDOWS"
     foreach ($cs in @($schedulerConnStr)) {
-        Invoke-SqlNonQuery -ConnectionString $cs -Sql "IF USER_ID(N'$sqlLoginLit') IS NULL CREATE USER [$sqlLoginEsc] FOR LOGIN [$sqlLoginEsc]; ALTER ROLE db_owner ADD MEMBER [$sqlLoginEsc];"
+        Invoke-SqlNonQuery -ConnectionString $cs -Sql "IF USER_ID(N'$sqlLoginLit') IS NULL CREATE USER [$sqlLoginEsc] FOR LOGIN [$sqlLoginEsc] ELSE ALTER USER [$sqlLoginEsc] WITH LOGIN = [$sqlLoginEsc]; ALTER ROLE db_owner ADD MEMBER [$sqlLoginEsc];"
     }
     Write-Ok "$sqlLoginName is db_owner on SqlScheduler"
 } else {
@@ -768,7 +781,7 @@ if ($resultsExists -eq 0) {
     }
 }
 if (-not $SqlUser) {
-    Invoke-SqlNonQuery -ConnectionString $resultsConnStr -Sql "IF USER_ID(N'$sqlLoginLit') IS NULL CREATE USER [$sqlLoginEsc] FOR LOGIN [$sqlLoginEsc]; ALTER ROLE db_owner ADD MEMBER [$sqlLoginEsc];"
+    Invoke-SqlNonQuery -ConnectionString $resultsConnStr -Sql "IF USER_ID(N'$sqlLoginLit') IS NULL CREATE USER [$sqlLoginEsc] FOR LOGIN [$sqlLoginEsc] ELSE ALTER USER [$sqlLoginEsc] WITH LOGIN = [$sqlLoginEsc]; ALTER ROLE db_owner ADD MEMBER [$sqlLoginEsc];"
     $appResultsConnStr = $resultsConnStr
     Write-Ok "$sqlLoginName is db_owner on Results"
 } else {
